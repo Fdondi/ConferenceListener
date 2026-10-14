@@ -1,0 +1,1005 @@
+//! Per-session SQLite storage: transcript segments, topic windows, extracted items and
+//! the speaker map, with FTS5 over segment and item text.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::asr::Segment;
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub source_mode: String,
+    pub source_path: Option<String>,
+    pub started_at: String,
+    pub duration_secs: Option<f64>,
+    pub language: Option<String>,
+    pub asr_model: Option<String>,
+    pub diar_model: Option<String>,
+    pub llm_model: Option<String>,
+    /// Priming data (`prime::Prime` as JSON) or `{}`.
+    pub event_meta: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentRow {
+    pub id: i64,
+    pub slot: usize,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub text: String,
+    pub overlap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowRow {
+    pub id: i64,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub seg_first: i64,
+    pub seg_last: i64,
+    pub summary_line: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerRow {
+    pub slot: usize,
+    pub name: Option<String>,
+    pub confidence: f64,
+    pub source: Option<String>,
+}
+
+/// Where an item's evidence lives in the transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpanRefs {
+    pub segment_ids: Vec<i64>,
+    pub t0: f64,
+    pub t1: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemRow {
+    pub id: i64,
+    pub window_id: i64,
+    pub kind: String,
+    pub text: String,
+    pub slot: Option<usize>,
+    pub spans: SpanRefs,
+    pub relevance: serde_json::Map<String, serde_json::Value>,
+    pub escalated: bool,
+}
+
+impl ItemRow {
+    pub fn importance(&self) -> f64 {
+        self.relevance
+            .get("importance")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    }
+}
+
+impl ItemRow {
+    /// Relevance to my profile (0–1), when scored.
+    pub fn for_me(&self) -> Option<f64> {
+        self.relevance.get("for_me").and_then(|v| v.as_f64())
+    }
+
+    /// Number stored under `key` in the relevance map.
+    pub fn rel_f64(&self, key: &str) -> Option<f64> {
+        self.relevance.get(key).and_then(|v| v.as_f64())
+    }
+
+    pub fn rel_str(&self, key: &str) -> Option<&str> {
+        self.relevance.get(key).and_then(|v| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarkRow {
+    pub id: i64,
+    pub t: f64,
+    pub note: String,
+    pub created_at: String,
+}
+
+/// One cloud request as logged (see `cloud_call` in the schema).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CloudCallRow {
+    pub id: i64,
+    pub at: String,
+    pub purpose: String,
+    pub model: String,
+    pub request_json: String,
+    pub response_text: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: f64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Item types the local LLM produces per window; re-extraction replaces only these.
+pub const EXTRACTED_KINDS: [&str; 3] = ["claim", "ask", "quote"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchHit {
+    Segment { row: SegmentRow, snippet: String },
+    Item { row: ItemRow, snippet: String },
+}
+
+pub struct Store {
+    conn: Connection,
+    session_id: String,
+}
+
+impl Store {
+    /// Create a new session database (fails if the file already holds a session).
+    pub fn create(path: &Path, meta: &SessionMeta) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn, meta)
+    }
+
+    pub fn create_in_memory(meta: &SessionMeta) -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, meta)
+    }
+
+    fn init(conn: Connection, meta: &SessionMeta) -> Result<Self> {
+        configure(&conn)?;
+        conn.execute_batch(SCHEMA)?;
+        let existing: i64 = conn.query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))?;
+        if existing > 0 {
+            bail!("database already contains a session");
+        }
+        conn.execute(
+            "INSERT INTO session (id, title, source_mode, source_path, started_at, duration_secs,
+                                  language, asr_model, diar_model, llm_model, event_meta_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                meta.id,
+                meta.title,
+                meta.source_mode,
+                meta.source_path,
+                meta.started_at,
+                meta.duration_secs,
+                meta.language,
+                meta.asr_model,
+                meta.diar_model,
+                meta.llm_model,
+                meta_json(&meta.event_meta)
+            ],
+        )?;
+        Ok(Self {
+            conn,
+            session_id: meta.id.clone(),
+        })
+    }
+
+    /// Open an existing session database.
+    pub fn open(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            bail!("no such session database: {}", path.display());
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        configure(&conn)?;
+        conn.execute_batch(SCHEMA)?;
+        let session_id: String = conn
+            .query_row("SELECT id FROM session LIMIT 1", [], |r| r.get(0))
+            .optional()?
+            .context("database has no session row")?;
+        Ok(Self { conn, session_id })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn session(&self) -> Result<SessionMeta> {
+        Ok(self.conn.query_row(
+            "SELECT id, title, source_mode, source_path, started_at, duration_secs, language,
+                    asr_model, diar_model, llm_model, event_meta_json FROM session WHERE id = ?1",
+            [&self.session_id],
+            |r| {
+                Ok(SessionMeta {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    source_mode: r.get(2)?,
+                    source_path: r.get(3)?,
+                    started_at: r.get(4)?,
+                    duration_secs: r.get(5)?,
+                    language: r.get(6)?,
+                    asr_model: r.get(7)?,
+                    diar_model: r.get(8)?,
+                    llm_model: r.get(9)?,
+                    event_meta: serde_json::from_str(&r.get::<_, String>(10)?)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+            },
+        )?)
+    }
+
+    /// (segments, windows, items) in this session.
+    pub fn counts(&self) -> Result<(usize, usize, usize)> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM segment WHERE session_id = ?1),
+                    (SELECT COUNT(*) FROM window WHERE session_id = ?1),
+                    (SELECT COUNT(*) FROM item i JOIN window w ON w.id = i.window_id
+                      WHERE w.session_id = ?1)",
+            [&self.session_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)? as usize,
+                ))
+            },
+        )?)
+    }
+
+    pub fn set_duration(&self, secs: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET duration_secs = ?1 WHERE id = ?2",
+            params![secs, self.session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_llm_model(&self, model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET llm_model = ?1 WHERE id = ?2",
+            params![model, self.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record the transcription language and models once they are resolved.
+    pub fn set_asr(&self, language: &str, asr_model: &str, diar_model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET language = ?1, asr_model = ?2, diar_model = ?3 WHERE id = ?4",
+            params![language, asr_model, diar_model, self.session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_event_meta(&self, meta: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET event_meta_json = ?1 WHERE id = ?2",
+            params![meta_json(meta), self.session_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- segments -------------------------------------------------------------------
+
+    pub fn insert_segment(&self, seg: &Segment) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO segment (session_id, slot, t_start, t_end, text, overlap_flag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.session_id,
+                seg.slot as i64,
+                seg.t_start,
+                seg.t_end,
+                seg.text,
+                seg.overlap as i64
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO speaker (session_id, slot) VALUES (?1, ?2)",
+            params![self.session_id, seg.slot as i64],
+        )?;
+        Ok(id)
+    }
+
+    pub fn segments(&self) -> Result<Vec<SegmentRow>> {
+        self.query_segments(
+            "WHERE session_id = ?1 ORDER BY t_start, id",
+            params![self.session_id],
+        )
+    }
+
+    /// Segments with ids in `first..=last`, in time order.
+    pub fn segments_in_range(&self, first: i64, last: i64) -> Result<Vec<SegmentRow>> {
+        self.query_segments(
+            "WHERE session_id = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY t_start, id",
+            params![self.session_id, first, last],
+        )
+    }
+
+    /// Segments overlapping `[t0, t1]` seconds, in time order.
+    pub fn segments_between(&self, t0: f64, t1: f64) -> Result<Vec<SegmentRow>> {
+        self.query_segments(
+            "WHERE session_id = ?1 AND t_end >= ?2 AND t_start <= ?3 ORDER BY t_start, id",
+            params![self.session_id, t0, t1],
+        )
+    }
+
+    /// Segments with id greater than `after`, in id order (live feed).
+    pub fn segments_after(&self, after: i64, limit: usize) -> Result<Vec<SegmentRow>> {
+        self.query_segments(
+            "WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            params![self.session_id, after, limit as i64],
+        )
+    }
+
+    /// The last `n` segments, in time order.
+    pub fn last_segments(&self, n: usize) -> Result<Vec<SegmentRow>> {
+        let mut v = self.query_segments(
+            "WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+            params![self.session_id, n as i64],
+        )?;
+        v.reverse();
+        Ok(v)
+    }
+
+    pub fn segments_by_ids(&self, ids: &[i64]) -> Result<Vec<SegmentRow>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.extend(self.query_segments("WHERE id = ?1", params![id])?);
+        }
+        out.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
+        Ok(out)
+    }
+
+    fn query_segments(&self, clause: &str, p: impl rusqlite::Params) -> Result<Vec<SegmentRow>> {
+        let sql =
+            format!("SELECT id, slot, t_start, t_end, text, overlap_flag FROM segment {clause}");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(p, segment_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- windows --------------------------------------------------------------------
+
+    pub fn insert_window(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        seg_first: i64,
+        seg_last: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO window (session_id, t_start, t_end, seg_first, seg_last)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.session_id, t_start, t_end, seg_first, seg_last],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn window(&self, id: i64) -> Result<WindowRow> {
+        self.query_windows("WHERE id = ?1", params![id])?
+            .pop()
+            .with_context(|| format!("no window {id}"))
+    }
+
+    pub fn windows(&self) -> Result<Vec<WindowRow>> {
+        self.query_windows(
+            "WHERE session_id = ?1 ORDER BY t_start",
+            params![self.session_id],
+        )
+    }
+
+    /// Windows still needing extraction (pending or failed).
+    pub fn unfinished_windows(&self) -> Result<Vec<WindowRow>> {
+        self.query_windows(
+            "WHERE session_id = ?1 AND status != 'done' ORDER BY t_start",
+            params![self.session_id],
+        )
+    }
+
+    fn query_windows(&self, clause: &str, p: impl rusqlite::Params) -> Result<Vec<WindowRow>> {
+        let sql = format!(
+            "SELECT id, t_start, t_end, seg_first, seg_last, summary_line, status FROM window {clause}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(p, |r| {
+            Ok(WindowRow {
+                id: r.get(0)?,
+                t_start: r.get(1)?,
+                t_end: r.get(2)?,
+                seg_first: r.get(3)?,
+                seg_last: r.get(4)?,
+                summary_line: r.get(5)?,
+                status: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_window_status(&self, id: i64, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE window SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically replace a window's items and summary and mark it done.
+    pub fn store_window_result(
+        &mut self,
+        window_id: i64,
+        summary: &str,
+        items: &[ItemRow],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM item WHERE window_id = ?1 AND type IN ('claim', 'ask', 'quote')",
+            [window_id],
+        )?;
+        for it in items {
+            tx.execute(
+                "INSERT INTO item (window_id, type, text, slot, span_refs_json, relevance_json, escalated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    window_id,
+                    it.kind,
+                    it.text,
+                    it.slot.map(|s| s as i64),
+                    serde_json::to_string(&it.spans)?,
+                    serde_json::to_string(&it.relevance)?,
+                    it.escalated as i64
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE window SET summary_line = ?1, status = 'done' WHERE id = ?2",
+            params![summary, window_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- items ----------------------------------------------------------------------
+
+    pub fn items(&self) -> Result<Vec<ItemRow>> {
+        self.query_items(
+            "JOIN window w ON w.id = i.window_id WHERE w.session_id = ?1 ORDER BY i.id",
+            params![self.session_id],
+        )
+    }
+
+    pub fn items_in_window(&self, window_id: i64) -> Result<Vec<ItemRow>> {
+        self.query_items("WHERE i.window_id = ?1 ORDER BY i.id", params![window_id])
+    }
+
+    pub fn item(&self, id: i64) -> Result<ItemRow> {
+        self.query_items("WHERE i.id = ?1", params![id])?
+            .pop()
+            .with_context(|| format!("no item {id}"))
+    }
+
+    /// Items with id greater than `after` (live feed).
+    pub fn items_after(&self, after: i64) -> Result<Vec<ItemRow>> {
+        self.query_items(
+            "JOIN window w ON w.id = i.window_id WHERE w.session_id = ?1 AND i.id > ?2 ORDER BY i.id",
+            params![self.session_id, after],
+        )
+    }
+
+    /// Add a single item (cloud takeaways, hooks, question drafts).
+    pub fn insert_item(&self, it: &ItemRow) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO item (window_id, type, text, slot, span_refs_json, relevance_json, escalated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                it.window_id,
+                it.kind,
+                it.text,
+                it.slot.map(|s| s as i64),
+                serde_json::to_string(&it.spans)?,
+                serde_json::to_string(&it.relevance)?,
+                it.escalated as i64
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_item_relevance(
+        &self,
+        id: i64,
+        relevance: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE item SET relevance_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(relevance)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_item_escalated(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE item SET escalated = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    fn query_items(&self, clause: &str, p: impl rusqlite::Params) -> Result<Vec<ItemRow>> {
+        let sql = format!(
+            "SELECT i.id, i.window_id, i.type, i.text, i.slot, i.span_refs_json, i.relevance_json,
+                    i.escalated FROM item i {clause}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(p, item_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- speakers -------------------------------------------------------------------
+
+    pub fn speakers(&self) -> Result<Vec<SpeakerRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT slot, name, confidence, source FROM speaker WHERE session_id = ?1 ORDER BY slot",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(SpeakerRow {
+                slot: r.get::<_, i64>(0)? as usize,
+                name: r.get(1)?,
+                confidence: r.get(2)?,
+                source: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set a slot's name unless the existing mapping is at least as confident.
+    /// Returns whether the mapping changed.
+    pub fn propose_speaker(
+        &self,
+        slot: usize,
+        name: &str,
+        confidence: f64,
+        source: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT INTO speaker (session_id, slot, name, confidence, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (session_id, slot) DO UPDATE
+               SET name = excluded.name, confidence = excluded.confidence, source = excluded.source
+               WHERE speaker.name IS NULL OR speaker.confidence < excluded.confidence",
+            params![self.session_id, slot as i64, name, confidence, source],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Manual mapping always wins.
+    pub fn set_speaker(&self, slot: usize, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO speaker (session_id, slot, name, confidence, source)
+             VALUES (?1, ?2, ?3, 1.0, 'manual')
+             ON CONFLICT (session_id, slot) DO UPDATE
+               SET name = excluded.name, confidence = 1.0, source = 'manual'",
+            params![self.session_id, slot as i64, name],
+        )?;
+        Ok(())
+    }
+
+    // ---- marks, labels ----------------------------------------------------------------
+
+    pub fn add_mark(&self, t: f64, note: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO mark (session_id, t, note, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![self.session_id, t, note, now_rfc3339()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn marks(&self) -> Result<Vec<MarkRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, t, note, created_at FROM mark WHERE session_id = ?1 ORDER BY t",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(MarkRow {
+                id: r.get(0)?,
+                t: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Label an item (`useful`, `not_useful`, `used`); an empty label clears it.
+    pub fn set_label(&self, item_id: i64, label: &str) -> Result<()> {
+        if label.is_empty() {
+            self.conn
+                .execute("DELETE FROM label WHERE item_id = ?1", [item_id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO label (item_id, label, at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (item_id) DO UPDATE SET label = excluded.label, at = excluded.at",
+                params![item_id, label, now_rfc3339()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn labels(&self) -> Result<std::collections::HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT l.item_id, l.label FROM label l JOIN item i ON i.id = l.item_id
+             JOIN window w ON w.id = i.window_id WHERE w.session_id = ?1",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- cloud log, debrief ---------------------------------------------------------
+
+    pub fn log_cloud_call(&self, c: &CloudCallRow) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO cloud_call (session_id, at, purpose, model, request_json, response_text,
+                input_tokens, output_tokens, cache_read, cache_write, cost_usd, ok, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                self.session_id,
+                c.at,
+                c.purpose,
+                c.model,
+                c.request_json,
+                c.response_text,
+                c.input_tokens as i64,
+                c.output_tokens as i64,
+                c.cache_read as i64,
+                c.cache_write as i64,
+                c.cost_usd,
+                c.ok as i64,
+                c.error
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn cloud_calls(&self) -> Result<Vec<CloudCallRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, at, purpose, model, request_json, response_text, input_tokens,
+                    output_tokens, cache_read, cache_write, cost_usd, ok, error
+             FROM cloud_call WHERE session_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(CloudCallRow {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                purpose: r.get(2)?,
+                model: r.get(3)?,
+                request_json: r.get(4)?,
+                response_text: r.get(5)?,
+                input_tokens: r.get::<_, i64>(6)? as u64,
+                output_tokens: r.get::<_, i64>(7)? as u64,
+                cache_read: r.get::<_, i64>(8)? as u64,
+                cache_write: r.get::<_, i64>(9)? as u64,
+                cost_usd: r.get(10)?,
+                ok: r.get::<_, i64>(11)? != 0,
+                error: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Total cloud spend for this session (USD), and the number of calls for `purpose`.
+    pub fn cloud_spend(&self, purpose: Option<&str>) -> Result<(f64, usize)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0),
+                    COALESCE(SUM(CASE WHEN purpose = ?2 THEN 1 ELSE 0 END), 0)
+             FROM cloud_call WHERE session_id = ?1",
+            params![self.session_id, purpose.unwrap_or("")],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? as usize)),
+        )?)
+    }
+
+    pub fn set_debrief(&self, json: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO debrief (session_id, json, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id) DO UPDATE SET json = excluded.json, created_at = excluded.created_at",
+            params![self.session_id, json.to_string(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn debrief(&self) -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM debrief WHERE session_id = ?1",
+                [&self.session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    // ---- search ---------------------------------------------------------------------
+
+    /// Full-text search over segments and items. Every whitespace-separated term must
+    /// match (terms are quoted, so FTS5 operators in user input are taken literally).
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let fts_query = query
+            .split_whitespace()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hits = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT s.id, s.slot, s.t_start, s.t_end, s.text, s.overlap_flag,
+                        snippet(segment_fts, 0, '**', '**', '…', 12)
+                 FROM segment_fts JOIN segment s ON s.id = segment_fts.rowid
+                 WHERE segment_fts MATCH ?1 AND s.session_id = ?2
+                 ORDER BY rank LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![fts_query, self.session_id, limit as i64], |r| {
+                Ok(SearchHit::Segment {
+                    row: segment_row(r)?,
+                    snippet: r.get(6)?,
+                })
+            })?;
+            hits.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT i.id, i.window_id, i.type, i.text, i.slot, i.span_refs_json, i.relevance_json,
+                        i.escalated, snippet(item_fts, 0, '**', '**', '…', 12)
+                 FROM item_fts JOIN item i ON i.id = item_fts.rowid
+                 JOIN window w ON w.id = i.window_id
+                 WHERE item_fts MATCH ?1 AND w.session_id = ?2
+                 ORDER BY rank LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![fts_query, self.session_id, limit as i64], |r| {
+                Ok(SearchHit::Item {
+                    row: item_row(r)?,
+                    snippet: r.get(8)?,
+                })
+            })?;
+            hits.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(hits)
+    }
+}
+
+pub fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+fn meta_json(v: &serde_json::Value) -> String {
+    if v.is_null() {
+        "{}".into()
+    } else {
+        v.to_string()
+    }
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn segment_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
+    Ok(SegmentRow {
+        id: r.get(0)?,
+        slot: r.get::<_, i64>(1)? as usize,
+        t_start: r.get(2)?,
+        t_end: r.get(3)?,
+        text: r.get(4)?,
+        overlap: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+fn item_row(r: &rusqlite::Row) -> rusqlite::Result<ItemRow> {
+    let json_err = |i, e: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+    };
+    let spans: String = r.get(5)?;
+    let relevance: String = r.get(6)?;
+    Ok(ItemRow {
+        id: r.get(0)?,
+        window_id: r.get(1)?,
+        kind: r.get(2)?,
+        text: r.get(3)?,
+        slot: r.get::<_, Option<i64>>(4)?.map(|s| s as usize),
+        spans: serde_json::from_str(&spans).map_err(|e| json_err(5, e))?,
+        relevance: serde_json::from_str(&relevance).map_err(|e| json_err(6, e))?,
+        escalated: r.get::<_, i64>(7)? != 0,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn meta() -> SessionMeta {
+        SessionMeta {
+            id: "test".into(),
+            title: "Test session".into(),
+            source_mode: "file".into(),
+            source_path: Some("talk.wav".into()),
+            started_at: "2026-10-01T10:00:00Z".into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn seg(slot: usize, t0: f64, t1: f64, text: &str) -> Segment {
+        Segment {
+            slot,
+            t_start: t0,
+            t_end: t1,
+            text: text.into(),
+            overlap: false,
+        }
+    }
+
+    pub fn item(window_id: i64, kind: &str, text: &str, ids: Vec<i64>, importance: f64) -> ItemRow {
+        let mut relevance = serde_json::Map::new();
+        relevance.insert("importance".into(), importance.into());
+        ItemRow {
+            id: 0,
+            window_id,
+            kind: kind.into(),
+            text: text.into(),
+            slot: Some(0),
+            spans: SpanRefs {
+                segment_ids: ids,
+                t0: 0.0,
+                t1: 1.0,
+            },
+            relevance,
+            escalated: false,
+        }
+    }
+
+    #[test]
+    fn segments_windows_items_roundtrip() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s
+            .insert_segment(&seg(0, 0.0, 2.0, "Welcome to the panel."))
+            .unwrap();
+        let b = s
+            .insert_segment(&seg(1, 2.5, 5.0, "Thanks, I work on speculative decoding."))
+            .unwrap();
+        assert_eq!(s.segments().unwrap().len(), 2);
+        assert_eq!(
+            b,
+            a + 1,
+            "ids must be segment rowids even when a speaker row is created"
+        );
+        assert_eq!(s.segments_in_range(a, b).unwrap().len(), 2);
+        assert_eq!(s.speakers().unwrap().len(), 2);
+
+        let w = s.insert_window(0.0, 5.0, a, b).unwrap();
+        assert_eq!(s.unfinished_windows().unwrap().len(), 1);
+        s.store_window_result(
+            w,
+            "Intro",
+            &[item(w, "claim", "Works on decoding", vec![b], 0.8)],
+        )
+        .unwrap();
+        assert!(s.unfinished_windows().unwrap().is_empty());
+        let items = s.items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].importance(), 0.8);
+        assert_eq!(items[0].spans.segment_ids, vec![b]);
+
+        // Re-extraction replaces items instead of duplicating them.
+        s.store_window_result(
+            w,
+            "Intro",
+            &[item(w, "ask", "Who is hiring?", vec![a], 0.5)],
+        )
+        .unwrap();
+        let items = s.items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "ask");
+    }
+
+    #[test]
+    fn fts_search_finds_segments_and_items() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s
+            .insert_segment(&seg(
+                0,
+                0.0,
+                2.0,
+                "Speculative decoding speeds up inference.",
+            ))
+            .unwrap();
+        s.insert_segment(&seg(1, 2.0, 4.0, "Quantization is another option."))
+            .unwrap();
+        let w = s.insert_window(0.0, 4.0, a, a + 1).unwrap();
+        s.store_window_result(
+            w,
+            "x",
+            &[item(w, "claim", "Decoding is faster", vec![a], 0.5)],
+        )
+        .unwrap();
+
+        let hits = s.search("decoding", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(matches!(&hits[0], SearchHit::Segment { row, snippet }
+            if row.id == a && snippet.contains("**decoding**")));
+        assert!(matches!(&hits[1], SearchHit::Item { .. }));
+        assert!(s.search("speculative quantization", 10).unwrap().is_empty());
+        // FTS operators in user input are not interpreted.
+        assert!(s.search("decoding\" OR \"x", 10).is_ok());
+    }
+
+    #[test]
+    fn speaker_proposals_respect_confidence_and_manual() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        s.insert_segment(&seg(2, 0.0, 1.0, "hi")).unwrap();
+        assert!(s.propose_speaker(2, "Alice", 0.6, "self-intro").unwrap());
+        assert!(!s.propose_speaker(2, "Bob", 0.5, "self-intro").unwrap());
+        s.set_speaker(2, "Alicia").unwrap();
+        assert!(!s.propose_speaker(2, "Carol", 0.9, "self-intro").unwrap());
+        let sp = s.speakers().unwrap();
+        assert_eq!(sp[0].name.as_deref(), Some("Alicia"));
+        assert_eq!(sp[0].source.as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn reextraction_keeps_cloud_items_and_logs_cost() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s
+            .insert_segment(&seg(0, 0.0, 2.0, "We need GPUs."))
+            .unwrap();
+        let w = s.insert_window(0.0, 2.0, a, a).unwrap();
+        s.store_window_result(w, "x", &[item(w, "ask", "Needs GPUs", vec![a], 0.6)])
+            .unwrap();
+        let ask = s.items().unwrap()[0].id;
+        let mut t = item(w, "takeaway", "Offer my cluster", vec![a], 0.9);
+        t.relevance.insert("source_item".into(), ask.into());
+        let tid = s.insert_item(&t).unwrap();
+        s.set_item_escalated(ask).unwrap();
+        s.set_label(tid, "useful").unwrap();
+        s.store_window_result(w, "x", &[item(w, "claim", "GPUs are scarce", vec![a], 0.5)])
+            .unwrap();
+        let kinds: Vec<String> = s.items().unwrap().into_iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, vec!["takeaway", "claim"]);
+        assert_eq!(s.labels().unwrap()[&tid], "useful");
+
+        s.log_cloud_call(&CloudCallRow {
+            purpose: "takeaway".into(),
+            model: "m".into(),
+            request_json: "{}".into(),
+            cost_usd: 0.02,
+            ok: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let (spent, n) = s.cloud_spend(Some("takeaway")).unwrap();
+        assert!((spent - 0.02).abs() < 1e-12);
+        assert_eq!(n, 1);
+        s.add_mark(12.5, "good point").unwrap();
+        assert_eq!(s.marks().unwrap()[0].note, "good point");
+        s.set_debrief(&serde_json::json!({"takeaways": []}))
+            .unwrap();
+        assert!(s.debrief().unwrap().is_some());
+    }
+
+    #[test]
+    fn reopen_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite");
+        {
+            let s = Store::create(&path, &meta()).unwrap();
+            s.insert_segment(&seg(0, 0.0, 1.0, "hello")).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.session_id(), "test");
+        assert_eq!(s.session().unwrap().title, "Test session");
+        assert_eq!(s.segments().unwrap()[0].text, "hello");
+        assert!(Store::create(&path, &meta()).is_err());
+    }
+}

@@ -1,0 +1,704 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talk Listener</title>
+<style>
+:root {
+  --bg: #e9edf2;          /* projector-screen grey */
+  --surface: #ffffff;
+  --sunk: #f3f5f8;
+  --ink: #1b2333;
+  --muted: #5b6577;
+  --line: #d3d9e2;
+  --spot: #e8a33d;        /* stage spotlight: hot hooks */
+  --spot-soft: #fbefd9;
+  --live: #c2413a;        /* on-air */
+  --ok: #2f7d5b;
+  --link: #2a5aa8;
+  --speech: Charter, "Bitstream Charter", "Iowan Old Style", Georgia, "Times New Roman", serif;
+  --ui: system-ui, -apple-system, "Segoe UI", Cantarell, "Noto Sans", sans-serif;
+  --s0: #2a5aa8; --s1: #b5532c; --s2: #2f7d5b; --s3: #7a4fb0;
+  --s4: #a0306a; --s5: #3b8a9c; --s6: #8a7a1f; --s7: #55606f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161b24; --surface: #1f2632; --sunk: #1a202a; --ink: #e6e9ef; --muted: #9aa4b5;
+    --line: #313a49; --spot: #f0b552; --spot-soft: #3a3020; --link: #8fb3f0;
+    --s0: #7fa6ea; --s1: #e08a64; --s2: #6cc49a; --s3: #b393e0; --s4: #e078ad; --s5: #74c4d6; --s6: #d2c060; --s7: #a3adbb;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 var(--ui); }
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--link); }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 10px 20px;
+  background: var(--surface); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+header select { max-width: 340px; }
+.status { display: flex; gap: 14px; margin-left: auto; color: var(--muted); font-size: 13px; align-items: center; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-right: 5px; }
+.dot.on { background: var(--ok); }
+.onair { display: none; align-items: center; gap: 8px; color: var(--live); font-weight: 600; }
+.onair.on { display: inline-flex; }
+.onair .dot { background: var(--live); animation: pulse 1.6s infinite; }
+.meter { width: 60px; height: 6px; background: var(--sunk); border-radius: 3px; overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--live); width: 0; }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .onair .dot { animation: none; } }
+
+nav { display: flex; gap: 2px; padding: 0 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+nav button { border: 0; background: none; padding: 10px 14px; cursor: pointer; color: var(--muted);
+  border-bottom: 3px solid transparent; }
+nav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+
+main { padding: 20px; max-width: 1380px; margin: 0 auto; }
+section[hidden] { display: none; }
+h2 { font-size: 15px; margin: 0 0 10px; font-weight: 650; }
+h3 { font-size: 14px; margin: 18px 0 6px; font-weight: 650; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+.cols { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.cols.wide-left { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .cols, .cols.wide-left { grid-template-columns: 1fr; } }
+label.field { display: block; margin: 0 0 12px; }
+label.field span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+input[type=text], input[type=url], input[type=search], textarea, select {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--sunk); }
+textarea { min-height: 64px; resize: vertical; }
+.check { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; font-size: 14px; }
+.btn { border: 1px solid var(--line); background: var(--surface); border-radius: 6px; padding: 7px 13px; cursor: pointer; }
+.btn:hover { border-color: var(--muted); }
+.btn.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.btn.live { background: var(--live); color: #fff; border-color: var(--live); }
+.btn:disabled { opacity: .5; cursor: progress; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.error { color: var(--live); white-space: pre-wrap; }
+
+/* Recording rules: shown before capture, deliberately prominent */
+.rules { border-left: 4px solid var(--muted); padding: 10px 14px; background: var(--sunk); border-radius: 0 6px 6px 0; margin: 10px 0; }
+.rules.not_allowed { border-color: var(--live); }
+.rules.ask_first, .rules.unclear { border-color: var(--spot); }
+.rules.allowed { border-color: var(--ok); }
+.rules blockquote { margin: 6px 0 0; font-family: var(--speech); font-size: 14px; }
+
+/* Speakers */
+.speakers { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 999px; padding: 4px 12px 4px 8px; cursor: pointer; font-size: 14px; }
+.chip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.chip small { color: var(--muted); }
+
+/* Items */
+.item { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; }
+.item .meta { font-size: 13px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.item .kind { font-weight: 600; color: var(--ink); }
+.item .text { margin: 3px 0; }
+.item .why { font-size: 13px; color: var(--muted); font-style: italic; }
+.item .acts { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.item .acts button { border: 1px solid var(--line); background: none; border-radius: 5px; padding: 2px 8px; font-size: 13px; cursor: pointer; color: var(--muted); }
+.item .acts button.on { color: var(--ink); border-color: var(--ink); }
+.item .src { font-family: var(--speech); border-left: 3px solid var(--line); padding-left: 10px; margin-top: 6px; }
+.score { display: inline-flex; align-items: center; gap: 5px; }
+.score b { display: inline-block; height: 6px; width: 44px; background: var(--sunk); border-radius: 3px; overflow: hidden; position: relative; }
+.score b::after { content: ""; position: absolute; inset: 0; width: var(--w); background: var(--spot); }
+/* The spotlight: hooks, takeaways and hits */
+.item.spot { background: var(--spot-soft); border-color: var(--spot); }
+.item.spot .kind { color: var(--ink); }
+.pinned:empty { display: none; }
+.pinned { margin-bottom: 16px; }
+
+/* Speech: the transcript reads as spoken words */
+.transcript { font-family: var(--speech); font-size: 16px; line-height: 1.55; }
+.transcript.live { max-height: 72vh; overflow-y: auto; padding-right: 6px; }
+.turn { border-left: 3px solid var(--c, var(--line)); padding: 2px 0 2px 12px; margin: 0 0 12px; }
+.turn .who { font-family: var(--ui); font-size: 13px; color: var(--c); font-weight: 600; }
+.turn .who time { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.seg.overlap { text-decoration: underline dotted var(--muted); }
+.seg.hl { background: var(--spot-soft); }
+
+.drafts .q { font-family: var(--speech); font-size: 16px; margin: 4px 0; }
+.timeline .win { border-top: 1px solid var(--line); padding: 10px 0; }
+.timeline .win time { color: var(--muted); font-size: 13px; }
+.hit { padding: 8px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.hit b { background: var(--spot-soft); font-weight: inherit; }
+.empty { color: var(--muted); padding: 14px 0; }
+.theme { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 6px;
+  grid-template-columns: 8.5em minmax(0, 1fr) 5em auto; align-items: start; }
+.theme textarea { grid-column: 2 / 5; min-height: 66px; font-size: 14px; }
+.theme input[type=number] { width: 100%; padding: 7px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--sunk); }
+.toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+.toolbar input[type=text] { width: 220px; }
+ol.plain { padding-left: 22px; margin: 6px 0; }
+ol.plain li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Talk Listener</h1>
+  <select id="sessionSel" aria-label="Session"></select>
+  <span class="onair" id="onair"><span class="dot"></span><span id="onairText">Live</span>
+    <span class="meter" title="Microphone level"><i id="level"></i></span></span>
+  <div class="status">
+    <span id="spend" class="small"></span>
+    <span><span class="dot" id="dLlm"></span>Local LLM</span>
+    <span><span class="dot" id="dEmb"></span>Embeddings</span>
+    <span><span class="dot" id="dCloud"></span>Claude</span>
+  </div>
+</header>
+<nav role="tablist">
+  <button role="tab" data-tab="profile">Profile</button>
+  <button role="tab" data-tab="before">Before</button>
+  <button role="tab" data-tab="during">During</button>
+  <button role="tab" data-tab="after">After</button>
+  <button role="tab" data-tab="search">Search</button>
+</nav>
+<main>
+
+<section id="profile" hidden>
+  <div class="cols">
+    <div class="panel">
+      <h2 id="ivTitle">What matters to you</h2>
+      <p class="muted small">Talk Listener matches what speakers say against these answers. Write one item per line, in your own words; each becomes a theme.</p>
+      <label class="field"><span>Your name</span><input type="text" id="ivName"></label>
+      <label class="field"><span>Who are you, professionally, in a sentence or two?</span><textarea id="ivAbout"></textarea></label>
+      <label class="field"><span>What do you want to learn about or follow closely? Topics, techniques, debates.</span><textarea id="ivInterests" placeholder="speculative decoding&#10;on-device speech recognition"></textarea></label>
+      <label class="field"><span>What can you offer others? Skills, tools you built, results, data.</span><textarea id="ivCapabilities" placeholder="real-time ASR pipelines in Rust"></textarea></label>
+      <label class="field"><span>What are you trying to achieve right now? A new role, collaborators, users, funding.</span><textarea id="ivGoals" placeholder="a senior ML systems role in Zurich"></textarea></label>
+      <label class="field"><span>Which open problems are you working on, that a speaker might help with?</span><textarea id="ivProblems"></textarea></label>
+      <label class="check"><input type="checkbox" id="ivExpand" checked> Let the local model write a fuller description for each theme (helps matching)</label>
+      <div class="row"><button class="btn primary" id="ivGo">Add to my profile</button><span class="muted small" id="ivInfo"></span></div>
+      <p class="error" id="ivErr"></p>
+    </div>
+    <div class="panel">
+      <h2>Your themes</h2>
+      <p class="muted small" id="thInfo"></p>
+      <p class="muted small">To derive themes from your CV or notes instead, run <code>tl profile add &lt;files&gt;</code> then <code>tl profile distill</code>.</p>
+      <div id="themes"></div>
+      <div class="row"><button class="btn primary" id="thSave" hidden>Save changes</button><span class="muted small" id="thMsg"></span></div>
+    </div>
+  </div>
+</section>
+
+<section id="before" hidden>
+  <div class="cols">
+    <div class="panel">
+      <h2>Prepare a session</h2>
+      <p class="muted small">Fetches the event pages now, while you are online. Nothing is recorded yet.</p>
+      <label class="field"><span>Event pages (one URL per line)</span><textarea id="pUrls" placeholder="https://…/sessions/inference-at-scale"></textarea></label>
+      <label class="field"><span>Recording or code-of-conduct page (optional)</span><input type="url" id="pRules"></label>
+      <label class="field"><span>Title (optional)</span><input type="text" id="pTitle"></label>
+      <label class="field"><span>Speakers you expect, one per line: Name, Affiliation</span><textarea id="pSpeakers"></textarea></label>
+      <label class="field"><span>Language</span>
+        <select id="pLang"><option value="">From the page</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
+      <label class="check"><input type="checkbox" id="pCloud"> Read the pages with Claude instead of the local model (sends the public page text)</label>
+      <label class="check"><input type="checkbox" id="pHooks"> Draft “talk to them about…” notes with Claude (sends speaker bios and your profile)</label>
+      <div class="row"><button class="btn primary" id="pGo">Prepare session</button>
+        <select id="pSaved" aria-label="Saved preparations"><option value="">Saved preparations…</option></select></div>
+      <p class="error" id="pErr"></p>
+    </div>
+    <div>
+      <div class="panel" id="primeView"><p class="empty">Prepare a session or pick a saved one to see its speakers and recording rules.</p></div>
+      <div class="panel" style="margin-top:20px">
+        <h2>Start listening</h2>
+        <label class="field"><span>Title</span><input type="text" id="lTitle"></label>
+        <label class="field"><span>Language</span>
+          <select id="lLang"><option value="">Default (config / preparation)</option><option value="auto">Detect from the first seconds</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
+        <label class="check"><input type="checkbox" id="lKeep"> Keep the audio (off by default; transcription happens in place)</label>
+        <label class="check"><input type="checkbox" id="lNoCloud"> No Claude calls in this session</label>
+        <label class="check" id="lAckRow" hidden><input type="checkbox" id="lAck"> I have read the recording rules and may record this session</label>
+        <div class="row"><button class="btn live" id="lStart">Start listening</button><button class="btn" id="lStop">Stop</button></div>
+        <p class="error" id="lErr"></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="during" hidden>
+  <p class="rules unclear" id="noProfile" hidden>No profile yet, so nothing is matched to your interests. <a href="#profile" data-tab-link="profile">Tell Talk Listener what matters to you</a>.</p>
+  <div class="speakers" id="dSpeakers"></div>
+  <div class="toolbar">
+    <button class="btn primary" id="dQuestion">Prep my question</button>
+    <input type="text" id="dNote" placeholder="Note for this moment (optional)">
+    <button class="btn" id="dMark">Mark this moment</button>
+    <span class="muted small" id="dInfo"></span>
+  </div>
+  <div class="cols wide-left">
+    <div>
+      <div class="panel drafts" id="drafts" hidden></div>
+      <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
+      <h2>Feed</h2>
+      <div id="feed"><p class="empty">Items appear here a minute or two into the talk, after each window is analysed.</p></div>
+    </div>
+    <div>
+      <h2>Transcript</h2>
+      <div class="transcript live" id="liveTranscript"><p class="empty">Waiting for speech.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="after" hidden>
+  <div class="toolbar">
+    <a class="btn" id="exportMd" href="#">Export Markdown</a>
+    <button class="btn" id="aDebrief">Write debrief with Claude</button>
+    <span class="error" id="aErr"></span>
+  </div>
+  <div class="cols wide-left">
+    <div>
+      <div class="panel" id="debrief"></div>
+      <h2 style="margin-top:20px">For me</h2>
+      <div id="forme"></div>
+      <h2 style="margin-top:20px">Timeline</h2>
+      <div class="timeline" id="timeline"></div>
+    </div>
+    <div>
+      <div id="marks"></div>
+      <h2>Transcript</h2>
+      <div class="transcript" id="fullTranscript"></div>
+    </div>
+  </div>
+</section>
+
+<section id="search" hidden>
+  <div class="toolbar">
+    <input type="search" id="sQuery" placeholder="speculative decoding" style="max-width:420px">
+    <select id="sScope"><option value="all">All sessions</option><option value="this">This session</option></select>
+    <button class="btn primary" id="sGo">Search</button>
+  </div>
+  <div id="sResults"></div>
+</section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ts = (t) => { t = Math.max(0, Math.round(t || 0)); const h = Math.floor(t/3600), m = Math.floor(t/60)%60, s = t%60;
+  return (h ? h + ":" + String(m).padStart(2,"0") : String(m).padStart(2,"0")) + ":" + String(s).padStart(2,"0"); };
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: {"Content-Type": "application/json", "X-TL": "1"}, body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  const v = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(v.error || r.statusText);
+  return v;
+}
+
+const S = { id: null, data: null, lastSeg: 0, status: null, tab: "before", prime: null, primeFile: "" };
+
+// ---- tabs -------------------------------------------------------------------------
+function showTab(tab) {
+  S.tab = tab;
+  for (const b of document.querySelectorAll("nav button")) b.setAttribute("aria-selected", b.dataset.tab === tab);
+  for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== tab;
+  try { localStorage.setItem("tl.tab", tab); } catch {}
+  history.replaceState(null, "", "#" + tab);
+  if (tab === "after") renderAfter();
+  if (tab === "profile") loadProfile();
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-tab-link]");
+  if (a) { e.preventDefault(); showTab(a.dataset.tabLink); }
+});
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => showTab(b.dataset.tab));
+
+// ---- status -----------------------------------------------------------------------
+async function pollStatus() {
+  try {
+    const st = await api("/api/status");
+    S.status = st;
+    $("dLlm").classList.toggle("on", st.llm);
+    $("dEmb").classList.toggle("on", st.embed);
+    $("dCloud").classList.toggle("on", st.cloud);
+    const lv = st.live;
+    $("onair").classList.toggle("on", lv.running);
+    $("lStop").disabled = !lv.running;
+    $("noProfile").hidden = !!st.profile;
+    $("lStart").disabled = lv.running;
+    $("onairText").textContent = lv.running ? `Live ${ts(lv.position)}` + (lv.lag_secs > 3 ? ` · ${lv.lag_secs.toFixed(0)} s behind` : "") : "";
+    $("level").style.width = Math.min(100, (lv.level || 0) * 600) + "%";
+    if (lv.running && lv.session_id && S.id !== lv.session_id) { await loadSessions(lv.session_id); }
+    if (lv.error) $("lErr").textContent = "Stopped: " + lv.error;
+  } catch (e) { /* server restarting */ }
+}
+
+// ---- sessions ---------------------------------------------------------------------
+async function loadSessions(select) {
+  const list = await api("/api/sessions");
+  const sel = $("sessionSel");
+  sel.innerHTML = list.length ? "" : "<option value=''>No sessions yet</option>";
+  for (const s of list) {
+    const o = document.createElement("option");
+    o.value = s.id;
+    o.textContent = `${s.title} — ${s.started_at.slice(0, 16).replace("T", " ")}`;
+    sel.appendChild(o);
+  }
+  const want = select || S.id || (list[0] && list[0].id);
+  if (want) { sel.value = want; await openSession(want); }
+}
+$("sessionSel").onchange = (e) => openSession(e.target.value);
+
+async function openSession(id) {
+  if (!id) return;
+  S.id = id; S.lastSeg = 0; S.data = null;
+  $("liveTranscript").innerHTML = "";
+  $("exportMd").href = "/api/report.md?id=" + encodeURIComponent(id);
+  await refresh();
+  if (S.tab === "after") renderAfter();
+}
+
+async function refresh() {
+  if (!S.id) return;
+  const first = !S.data;
+  const d = await api(`/api/session?id=${encodeURIComponent(S.id)}` + (first ? "" : `&seg=${S.lastSeg}`));
+  if (first) { S.data = d; } else {
+    S.data.segments.push(...d.segments);
+    for (const k of ["speakers", "items", "windows", "marks", "labels", "debrief", "cloud", "meta"]) S.data[k] = d[k];
+  }
+  if (d.segments.length) S.lastSeg = d.segments[d.segments.length - 1].id;
+  renderDuring(d.segments, first);
+  const budget = S.status ? S.status.budget_usd : 0;
+  $("spend").textContent = S.data.cloud.calls ? `Claude $${S.data.cloud.spent.toFixed(3)} of $${budget.toFixed(2)}` : "";
+}
+
+// ---- speakers ---------------------------------------------------------------------
+const color = (slot) => `var(--s${(slot ?? 7) % 8})`;
+function name(slot) {
+  if (slot === null || slot === undefined) return "Unknown";
+  const sp = S.data && S.data.speakers.find((s) => s.slot === slot);
+  return sp && sp.name ? sp.name : `Speaker ${slot}`;
+}
+function renderSpeakers() {
+  const el = $("dSpeakers");
+  el.innerHTML = "";
+  for (const sp of S.data.speakers) {
+    const b = document.createElement("button");
+    b.className = "chip";
+    b.title = "Rename" + (sp.source ? ` (name from ${sp.source})` : "");
+    b.innerHTML = `<i style="background:${color(sp.slot)}"></i>${esc(sp.name || "Speaker " + sp.slot)} <small>${ts(sp.talk)}</small>`;
+    b.onclick = async () => {
+      const n = prompt(`Name for speaker ${sp.slot}`, sp.name || "");
+      if (!n) return;
+      await api("/api/speaker", { id: S.id, slot: sp.slot, name: n });
+      await refresh(); renderAfter(true);
+    };
+    el.appendChild(b);
+  }
+}
+
+// ---- items ------------------------------------------------------------------------
+const KIND = { claim: "Claim", ask: "Ask", quote: "Quote", takeaway: "Takeaway", hook: "Talk to them", question: "Question" };
+function isSpot(it) {
+  const hit = S.status ? S.status.hit_score : 0.7;
+  return it.kind === "hook" || it.kind === "takeaway" || (it.rel.for_me ?? 0) >= hit;
+}
+function evidence(it) {
+  const byId = new Map(S.data.segments.map((s) => [s.id, s]));
+  return it.segs.map((id) => byId.get(id)).filter(Boolean).map((s) => s.text).join(" ");
+}
+function itemEl(it) {
+  const d = document.createElement("div");
+  d.className = "item" + (isSpot(it) ? " spot" : "");
+  const fm = it.rel.for_me;
+  const label = S.data.labels[it.id];
+  d.innerHTML = `
+    <div class="meta"><span class="kind">${KIND[it.kind] || it.kind}</span>
+      <span style="color:${color(it.slot)}">${esc(name(it.slot))}</span><span>${ts(it.t0)}</span>
+      ${fm !== undefined ? `<span class="score" title="Relevance to you"><b style="--w:${Math.round(fm*100)}%"></b>${fm.toFixed(2)}</span>` : ""}
+      ${it.escalated && !["takeaway","hook","question"].includes(it.kind) ? "<span>sent to Claude</span>" : ""}</div>
+    <div class="text">${esc(it.text)}</div>
+    ${it.rel.why ? `<div class="why">${esc(it.rel.why)}</div>` : ""}
+    ${it.rel.opener ? `<div class="why">Opener: “${esc(it.rel.opener)}”</div>` : ""}
+    <div class="acts"></div>`;
+  const acts = d.querySelector(".acts");
+  const add = (text, fn, on) => { const b = document.createElement("button"); b.textContent = text; if (on) b.className = "on"; b.onclick = fn; acts.appendChild(b); return b; };
+  if (it.kind !== "quote") add("Source", () => {
+    let s = d.querySelector(".src");
+    if (s) { s.remove(); return; }
+    s = document.createElement("div"); s.className = "src"; s.textContent = evidence(it) || "(not in this view)"; d.appendChild(s);
+  });
+  for (const [l, t] of [["useful", "Useful"], ["not_useful", "Not for me"]].concat(it.kind === "hook" || it.kind === "question" ? [["used", "I used this"]] : []))
+    add(t, async () => { await api("/api/label", { id: S.id, item: it.id, label: label === l ? "" : l }); await refresh(); renderAfter(true); }, label === l);
+  if (["claim", "ask", "quote"].includes(it.kind) && !it.escalated && S.status && S.status.cloud) {
+    const b = add("Ask Claude", async () => {
+      b.disabled = true; b.textContent = "Asking Claude…";
+      try { await api("/api/escalate", { id: S.id, item: it.id }); await refresh(); }
+      catch (e) { b.textContent = e.message; }
+    });
+  }
+  return d;
+}
+
+/** Drop quotes over the same words as an item ranked above them. */
+function dedupeQuotes(ranked) {
+  const out = [];
+  for (const it of ranked) {
+    if (it.kind === "quote" && out.some((o) => o.segs.some((s) => it.segs.includes(s)))) continue;
+    out.push(it);
+  }
+  return out;
+}
+
+function renderDuring(newSegs, full) {
+  renderSpeakers();
+  const items = [...S.data.items].sort((a, b) => b.id - a.id);
+  const pinned = $("pinned"), feed = $("feed");
+  pinned.innerHTML = ""; feed.innerHTML = "";
+  const spots = dedupeQuotes(items.filter((it) => isSpot(it) && it.kind !== "question")
+    .sort((a, b) => (b.rel.for_me ?? 1) - (a.rel.for_me ?? 1))).slice(0, 6);
+  for (const it of spots) pinned.appendChild(itemEl(it));
+  $("pinnedBox").hidden = !spots.length;
+  const rest = items.filter((it) => !spots.includes(it));
+  if (!rest.length && !spots.length) feed.innerHTML = `<p class="empty">Items appear here a minute or two into the talk, after each window is analysed.</p>`;
+  for (const it of rest.slice(0, 120)) feed.appendChild(itemEl(it));
+  const pending = S.data.windows.filter((w) => w.status !== "done").length;
+  $("dInfo").textContent = `${S.data.windows.length} windows` + (pending ? `, ${pending} waiting for the local model` : "");
+  // Transcript: append new segments (turns grouped by speaker).
+  const box = $("liveTranscript");
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  if (full) box.innerHTML = "";
+  if (full && !newSegs.length) box.innerHTML = `<p class="empty">Waiting for speech.</p>`;
+  appendTurns(box, newSegs);
+  if (atBottom || full) box.scrollTop = box.scrollHeight;
+}
+
+function appendTurns(box, segs) {
+  for (const s of segs) {
+    box.querySelector(".empty")?.remove();
+    let turn = box.lastElementChild;
+    if (!turn || turn.dataset.slot !== String(s.slot)) {
+      turn = document.createElement("div");
+      turn.className = "turn"; turn.dataset.slot = s.slot;
+      turn.style.setProperty("--c", color(s.slot));
+      turn.innerHTML = `<div class="who" data-slot="${s.slot}">${esc(name(s.slot))}<time>${ts(s.t0)}</time></div><p style="margin:0"></p>`;
+      box.appendChild(turn);
+    }
+    const span = document.createElement("span");
+    span.className = "seg" + (s.overlap ? " overlap" : "");
+    span.id = "seg-" + s.id;
+    span.textContent = s.text + " ";
+    if (s.overlap) span.title = "Overlapping speech";
+    turn.querySelector("p").appendChild(span);
+  }
+}
+
+// ---- during actions ---------------------------------------------------------------
+$("dMark").onclick = async () => {
+  if (!S.id) return;
+  const r = await api("/api/mark", { id: S.id, note: $("dNote").value });
+  $("dNote").value = "";
+  $("dInfo").textContent = `Marked ${ts(r.t)}`;
+};
+$("dQuestion").onclick = async () => {
+  if (!S.id) return;
+  const box = $("drafts"), b = $("dQuestion");
+  b.disabled = true; box.hidden = false; box.innerHTML = `<p class="muted">Drafting from the last few minutes…</p>`;
+  try {
+    const qs = await api("/api/question", { id: S.id });
+    box.innerHTML = `<h2>Questions you could ask</h2>` + (qs.length ? qs.map((q) =>
+      `<div class="q">${esc(q.question)}</div><div class="muted small">To ${esc(q.to)}${q.why ? " · " + esc(q.why) : ""}</div>`).join("<hr style='border:0;border-top:1px solid var(--line)'>") : `<p class="empty">No question came out of this part of the talk.</p>`);
+    await refresh();
+  } catch (e) { box.innerHTML = `<p class="error">${esc(e.message)}</p>`; }
+  b.disabled = false;
+};
+
+// ---- after ------------------------------------------------------------------------
+function renderAfter(force) {
+  if (!S.data || (S.tab !== "after" && !force)) return;
+  const d = S.data;
+  const byItem = new Map(d.items.map((i) => [i.id, i]));
+  const db = d.debrief;
+  $("debrief").innerHTML = db ? `
+    <h2>Debrief</h2><p>${esc(db.summary)}</p>
+    ${db.takeaways?.length ? `<h3>Takeaways</h3><ol class="plain">${db.takeaways.map((t) => `<li>${esc(t.text)} ${(t.item_ids || []).map((id) => byItem.get(id)).filter(Boolean).map((i) => `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>`).join(" ")}</li>`).join("")}</ol>` : ""}
+    ${db.hooks?.length ? `<h3>Who to talk to</h3>${db.hooks.map((h) => `<p><b style="color:${color(h.slot)}">${esc(name(h.slot) || h.speaker)}</b>: ${esc(h.hook)}<br><span class="muted">“${esc(h.opener)}”</span></p>`).join("")}` : ""}
+    ${db.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${db.follow_ups.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}`
+    : `<p class="empty">No debrief yet. ${S.status && S.status.cloud ? "Write one with Claude when the session is over." : "Set ANTHROPIC_API_KEY to write one with Claude."}</p>`;
+  const ranked = d.items.filter((i) => ["claim", "ask", "quote"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
+    .sort((a, b) => b.rel.for_me - a.rel.for_me);
+  const forme = dedupeQuotes(ranked).slice(0, 15);
+  const fm = $("forme"); fm.innerHTML = "";
+  if (!forme.length) fm.innerHTML = `<p class="empty">Nothing scored against your profile in this session. Add a profile with <code>tl profile add</code> and run <code>tl relevance</code>.</p>`;
+  forme.forEach((it) => fm.appendChild(itemEl(it)));
+  const tl = $("timeline"); tl.innerHTML = "";
+  for (const w of d.windows) {
+    const div = document.createElement("div"); div.className = "win";
+    div.innerHTML = `<time>${ts(w.t0)}–${ts(w.t1)}</time> <span>${esc(w.summary || (w.status === "failed" ? "Analysis failed" : "Not analysed yet"))}</span>`;
+    for (const it of d.items.filter((i) => i.window_id === w.id && ["claim", "ask", "takeaway", "hook", "question"].includes(i.kind)))
+      div.appendChild(itemEl(it));
+    tl.appendChild(div);
+  }
+  $("marks").innerHTML = d.marks.length ? `<h2>Marked moments</h2><ul>${d.marks.map((m) => `<li><a href="#" data-t="${m.t}">${ts(m.t)}</a> ${esc(m.note || "")}</li>`).join("")}</ul>` : "";
+  const ft = $("fullTranscript"); ft.innerHTML = "";
+  appendTurns(ft, d.segments);
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-seg], a[data-t]");
+  if (!a) return;
+  e.preventDefault();
+  let id = a.dataset.seg;
+  if (a.dataset.t) { const t = +a.dataset.t; const s = S.data.segments.filter((x) => x.t0 <= t).pop(); id = s && s.id; }
+  jumpTo(id);
+});
+function jumpTo(segId) {
+  const el = document.querySelector(`#fullTranscript #seg-${segId}`);
+  if (!el) return;
+  document.querySelectorAll(".seg.hl").forEach((x) => x.classList.remove("hl"));
+  el.classList.add("hl"); el.scrollIntoView({ block: "center" });
+}
+$("aDebrief").onclick = async () => {
+  const b = $("aDebrief"); b.disabled = true; $("aErr").textContent = "";
+  try { await api("/api/debrief", { id: S.id }); await refresh(); renderAfter(); }
+  catch (e) { $("aErr").textContent = e.message; }
+  b.disabled = false;
+};
+
+// ---- search -----------------------------------------------------------------------
+async function doSearch() {
+  const q = $("sQuery").value.trim(); if (!q) return;
+  const scope = $("sScope").value === "this" && S.id ? S.id : "all";
+  const hits = await api(`/api/search?q=${encodeURIComponent(q)}&id=${encodeURIComponent(scope)}`);
+  const el = $("sResults");
+  el.innerHTML = hits.length ? "" : `<p class="empty">No matches for “${esc(q)}”.</p>`;
+  for (const h of hits) {
+    const div = document.createElement("div"); div.className = "hit";
+    // Snippets mark matches with **…**; everything else is escaped.
+    const snip = esc(h.snippet).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+    div.innerHTML = `<div class="small muted">${esc(h.session_title)} · ${ts(h.t)} · ${esc(h.speaker)}${h.kind !== "segment" ? " · " + esc(KIND[h.kind] || h.kind) : ""}</div><div>${snip}</div>`;
+    div.onclick = async () => {
+      if (S.id !== h.session_id) { $("sessionSel").value = h.session_id; await openSession(h.session_id); }
+      showTab("after");
+      const seg = h.kind === "segment" ? h.id : (S.data.items.find((i) => i.id === h.id)?.segs[0]);
+      setTimeout(() => jumpTo(seg), 50);
+    };
+    el.appendChild(div);
+  }
+}
+$("sGo").onclick = doSearch;
+$("sQuery").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
+
+// ---- before -----------------------------------------------------------------------
+function renderPrime(p) {
+  S.prime = p;
+  const r = p.rules || {};
+  const recLabel = { allowed: "Recording allowed", not_allowed: "Recording not allowed", ask_first: "Ask before recording", unclear: "Recording rules unclear" }[r.recording] || "Recording rules unclear";
+  $("primeView").innerHTML = `
+    <h2>${esc(p.title)}</h2>
+    <p class="muted small">${esc([p.date, p.venue, (p.languages || []).join(", ")].filter(Boolean).join(" · "))}</p>
+    ${p.abstract ? `<p>${esc(p.abstract)}</p>` : ""}
+    <div class="rules ${esc(r.recording || "unclear")}"><b>${recLabel}</b>${r.summary ? ". " + esc(r.summary) : ""}
+      ${(r.excerpts || []).map((e) => `<blockquote>${esc(e)}</blockquote>`).join("")}
+      ${!r.excerpts?.length ? `<div class="muted small">No rules found on the pages. Check with the organisers; in Switzerland, recording non-public conversations without consent is an offence.</div>` : ""}</div>
+    ${p.speakers?.length ? `<h3>Speakers</h3><ul>${p.speakers.map((s) => `<li><b>${esc(s.name)}</b>${s.affiliation ? ", " + esc(s.affiliation) : ""}${s.role ? ` <span class="muted">(${esc(s.role)})</span>` : ""}</li>`).join("")}</ul>` : ""}
+    ${p.shortlist?.length ? `<h3>Worth talking to</h3>${p.shortlist.map((e) => `<div class="item spot"><div class="meta"><span class="kind">${esc(e.speaker)}</span>${e.themes.map((t) => `<span>${esc(t[1])}</span>`).join("")}</div>${e.hook ? `<div class="text">${esc(e.hook)}</div>` : ""}${e.opener ? `<div class="why">“${esc(e.opener)}”</div>` : ""}</div>`).join("")}` : ""}`;
+  $("lTitle").value = p.title || "";
+  $("lAckRow").hidden = r.recording === "allowed";
+}
+async function loadPrimes(select) {
+  const list = await api("/api/primes");
+  const sel = $("pSaved");
+  sel.innerHTML = `<option value="">Saved preparations…</option>` + list.map((p) => `<option value="${esc(p.file)}">${esc(p.title)}</option>`).join("");
+  if (select) sel.value = select;
+}
+$("pSaved").onchange = async (e) => {
+  S.primeFile = e.target.value;
+  if (!S.primeFile) { S.prime = null; $("lAckRow").hidden = true; return; }
+  renderPrime(await api("/api/prime?file=" + encodeURIComponent(S.primeFile)));
+};
+$("pGo").onclick = async () => {
+  const b = $("pGo"); b.disabled = true; b.textContent = "Fetching and reading…"; $("pErr").textContent = "";
+  try {
+    const r = await api("/api/prime", {
+      urls: $("pUrls").value, rules_urls: $("pRules").value, title: $("pTitle").value,
+      speakers: $("pSpeakers").value, languages: $("pLang").value ? [$("pLang").value] : [],
+      cloud: $("pCloud").checked, cloud_hooks: $("pHooks").checked });
+    S.primeFile = r.file; await loadPrimes(r.file); renderPrime(r.prime);
+  } catch (e) { $("pErr").textContent = e.message; }
+  b.disabled = false; b.textContent = "Prepare session";
+};
+$("lStart").onclick = async () => {
+  $("lErr").textContent = "";
+  try {
+    await api("/api/live/start", { title: $("lTitle").value, prime: S.primeFile, language: $("lLang").value,
+      keep_audio: $("lKeep").checked, no_cloud: $("lNoCloud").checked, rules_ack: $("lAck").checked });
+    setTimeout(async () => { await pollStatus(); showTab("during"); }, 1500);
+  } catch (e) { $("lErr").textContent = e.message; }
+};
+$("lStop").onclick = async () => { await api("/api/live/stop", {}); };
+
+// ---- profile ----------------------------------------------------------------------
+const KINDS = [["interest", "Interest"], ["capability", "Can offer"], ["goal", "Goal"], ["problem", "Open problem"]];
+let PROFILE = null;
+async function loadProfile() {
+  const r = await api("/api/profile");
+  PROFILE = r.profile;
+  $("ivTitle").textContent = PROFILE ? "Add to what matters to you" : "What matters to you";
+  if (PROFILE) { $("ivName").value ||= PROFILE.name || ""; $("ivAbout").value ||= PROFILE.summary || ""; }
+  $("thInfo").textContent = PROFILE
+    ? `Edit titles and descriptions; weight scales a theme's score (0 switches it off). ${r.docs.length} documents in your corpus.`
+    : "None yet. Answer the questions on the left.";
+  renderThemes();
+}
+function renderThemes() {
+  const box = $("themes"); box.innerHTML = "";
+  $("thSave").hidden = !PROFILE || !PROFILE.theme?.length;
+  for (const [i, t] of (PROFILE?.theme || []).entries()) {
+    const row = document.createElement("div"); row.className = "theme";
+    row.innerHTML = `<select aria-label="Kind">${KINDS.map(([k, l]) => `<option value="${k}"${k === t.kind ? " selected" : ""}>${l}</option>`).join("")}</select>
+      <input type="text" aria-label="Title" value="${esc(t.title)}">
+      <input type="number" aria-label="Weight" min="0" max="3" step="0.1" value="${t.weight ?? 1}">
+      <button class="btn" title="Remove this theme">Remove</button>
+      <textarea aria-label="Description">${esc(t.description)}</textarea>`;
+    const [kind, title, weight, del, desc] = [row.querySelector("select"), row.querySelector("input[type=text]"),
+      row.querySelector("input[type=number]"), row.querySelector("button"), row.querySelector("textarea")];
+    kind.onchange = () => t.kind = kind.value;
+    title.oninput = () => t.title = title.value;
+    weight.oninput = () => t.weight = parseFloat(weight.value) || 0;
+    desc.oninput = () => t.description = desc.value;
+    del.onclick = () => { PROFILE.theme.splice(i, 1); renderThemes(); $("thMsg").textContent = "Removed; save to keep the change."; };
+    box.appendChild(row);
+  }
+}
+$("thSave").onclick = async () => {
+  $("thMsg").textContent = "";
+  try { const r = await api("/api/profile", { profile: PROFILE }); PROFILE = r.profile; renderThemes(); $("thMsg").textContent = "Saved."; pollStatus(); }
+  catch (e) { $("thMsg").textContent = e.message; }
+};
+$("ivGo").onclick = async () => {
+  const lines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);
+  const b = $("ivGo"); b.disabled = true; $("ivErr").textContent = "";
+  $("ivInfo").textContent = $("ivExpand").checked ? "Writing descriptions with the local model…" : "";
+  try {
+    const r = await api("/api/profile/interview", { name: $("ivName").value, about: $("ivAbout").value,
+      interests: lines("ivInterests"), capabilities: lines("ivCapabilities"), goals: lines("ivGoals"),
+      problems: lines("ivProblems"), expand: $("ivExpand").checked });
+    PROFILE = r.profile;
+    for (const id of ["ivInterests", "ivCapabilities", "ivGoals", "ivProblems"]) $(id).value = "";
+    $("ivInfo").textContent = "Added. Review the themes on the right.";
+    await loadProfile(); pollStatus();
+  } catch (e) { $("ivErr").textContent = e.message; $("ivInfo").textContent = ""; }
+  b.disabled = false;
+};
+
+// ---- start ------------------------------------------------------------------------
+(async () => {
+  let tab = "during";
+  try { tab = localStorage.getItem("tl.tab") || tab; } catch {}
+  const fromHash = location.hash.slice(1);
+  await pollStatus();
+  if (S.status && !S.status.profile) tab = "profile";   // first thing to set up
+  if (["profile", "before", "during", "after", "search"].includes(fromHash)) tab = fromHash;
+  showTab(tab);
+  await loadSessions(S.status?.live?.session_id);
+  await loadPrimes();
+  setInterval(pollStatus, 2000);
+  setInterval(() => { if (S.id && (S.tab === "during" || S.status?.live?.running)) refresh().catch(() => {}); }, 2500);
+})();
+</script>
+</body>
+</html>

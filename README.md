@@ -1,0 +1,252 @@
+# Talk Listener
+
+Local-first listener for talks, panels and round tables. See [`talk-listener-plan.md`](talk-listener-plan.md) for the full design.
+
+**Status:** milestones M0–M6 are implemented, all in Rust.
+
+| Milestone | What you get |
+|---|---|
+| M0 Feasibility | `tl bench rtf / diar / contention / lid`, `tl eval wer` |
+| M1 File mode | `tl process`: transcript, per-window extraction, Markdown report |
+| M2 Profile and relevance | `tl profile …`, "For me" ranking, `tl relevance`, `tl eval relevance` |
+| M3 Live mode | `tl live` (microphone) and the local web UI (`tl serve`) |
+| M4 Priming | `tl prime`: event pages → speakers, recording rules, who-to-talk-to shortlist |
+| M5 Claude escalation | takeaways and hooks for hits, `tl question`, `tl debrief`, budget and call log |
+| M6 Multilingual and polish | language routing and ID, overlap flags, cross-session search, speaker-map editing in the UI |
+
+```
+audio file ─ffmpeg─┐                       ┌─ en: Nemotron-3 diarization + multitalker Parakeet (per-speaker streams)
+microphone ─pw-record┴→ 16 kHz PCM → router ┤
+                                            └─ other: Nemotron 3.5 multilingual ASR + Nemotron-3 diarization, merged by time
+  → speaker-attributed segments → SQLite (FTS5) → 60–120 s windows
+  → Qwen3-4B on llama-server (Vulkan iGPU): JSON-schema extraction (claims, asks, quotes, intros)
+  → relevance: Qwen3-Embedding similarity to my profile, then Qwen3-4B theme scores
+  → hits → Claude (optional): takeaway, hook, question drafts, end-of-session debrief
+  → Markdown report + web UI on localhost
+```
+
+Audio never leaves the machine and is not stored unless you ask (`--keep-audio`). The local models do all transcription and analysis. Claude only receives text: transcript excerpts, extracted items, your profile, and public event pages. It is called only when you have credentials and either a hit occurs or you ask. Every call and its cost is logged.
+
+## Setup
+
+Requirements: Rust ≥ 1.88 (edition 2024, let-chains), `ffmpeg`/`ffprobe`, a Vulkan driver for the LLM, and for live mode one of `pw-record` (PipeWire), `parec`, `arecord` or ffmpeg with PulseAudio. `pdftotext` (poppler) is needed only to add PDFs to your profile.
+
+```sh
+scripts/fetch-models.sh      # ~5 GB: multitalker ASR, diarizer, Qwen3-4B, Qwen3-Embedding-0.6B, Nemotron 3.5 multilingual
+scripts/setup-llama.sh       # prebuilt llama.cpp (Vulkan) into tools/llama
+scripts/fetch-eval-data.sh   # optional: AMI ES2004a meeting + reference RTTM for benchmarks
+cargo build --release        # first build downloads ONNX Runtime
+scripts/start-servers.sh     # LLM on :8080 (iGPU), embeddings on :8081 (CPU); `stop` / `status` too
+```
+
+Skip optional downloads with `SKIP_EMBED=1` (no relevance scoring) or `SKIP_ML=1` (English only).
+
+### Installing `tl`
+
+`cargo build` leaves the binary at `target/release/tl`. To put `tl` on your PATH:
+
+```sh
+cargo install --path .       # copies it to ~/.cargo/bin/tl; re-run after code changes
+```
+
+The binary is self-contained (ONNX Runtime is linked in), but `tl` looks for `models/`, `data/` and `config.toml` relative to the directory you run it from. Run it from the project directory, or add a shell alias that changes into it first:
+
+```sh
+# ~/.bashrc
+alias tl='(cd "$HOME/Documents/#GitHub/ConferenceListner" && command tl "$@")'
+```
+
+With the alias, file arguments resolve relative to the project directory, so give absolute paths (e.g. `tl process ~/Downloads/talk.mp4`).
+
+To change any setting, copy `config.example.toml` to `config.toml`. Global flags `--threads`, `--max-speakers`, `--latency` and `--llm-url` override the file.
+
+For Claude, set `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`, or log in with `ant auth login`). Without credentials everything still works, but there are no takeaways, hooks, question drafts or debriefs. `[cloud] enabled = false` guarantees that no call is ever made.
+
+## Usage
+
+### 1. Describe yourself (once, then occasionally)
+
+Tell it what matters to you. The quickest way is the interview: a few questions about your interests, what you can offer, your current goals and open problems. Each answer becomes a theme; the local LLM writes a fuller description of each to help matching. The web UI has the same questions in its **Profile** tab, and opens there until a profile exists. `tl process` and `tl live` warn when there is none, since nothing is matched to you without it.
+
+```sh
+tl profile interview                                  # answer in the terminal; shows the result and asks before saving
+tl profile add ~/cv.pdf ~/notes/ ~/src/*/README.md   # and/or: chunk + embed your documents (local)
+tl profile distill                                    # propose themes with the local LLM, show the diff, ask to save
+tl profile distill --cloud                            # same with Claude (sends the corpus text)
+tl profile init                                       # or start from a template and edit data/profile/profile.toml
+tl profile list | show
+```
+
+The profile has a short summary plus 10–20 themes. Each theme has a kind (`interest`, `capability`, `goal` or `problem`) and a weight; set the weight to 0 to switch a theme off. The profile is the fixed prompt prefix for relevance scoring and for Claude, so it stays small and readable. Edit it freely: the themes are keyed by id.
+
+### 2. Before the talk (online)
+
+```sh
+tl prime --url https://conf.example/sessions/inference-panel --rules-url https://conf.example/code-of-conduct \
+         --speaker "Ada Lovelace, Analytical Engines" [--lang it] [--cloud] [--hooks]
+```
+
+This writes `data/primes/<title>.json` with the abstract, speakers and the recording rules. The rules are the model's reading **plus the verbatim sentences from the pages**. The verdict is forced to "unclear" when the pages say nothing, and an organiser's video is not treated as permission for you to record. Fields the pages don't support (affiliations, dates) are dropped rather than guessed.
+
+With a profile, priming also builds a "worth talking to" shortlist from speaker bios. `--hooks` asks Claude for a reason and an opening line per speaker.
+
+### 3. During the talk
+
+```sh
+tl live --prime data/primes/inference-panel.json      # web UI at http://127.0.0.1:7878, Ctrl-C to stop
+tl live --no-ui --title "Hallway chat" --lang auto     # terminal only, prints the transcript
+tl serve                                              # UI only: prepare, start and stop sessions from the browser
+```
+
+Before capture starts, the rules are shown and you must confirm unless recording is explicitly allowed (`--yes` skips the prompt). The UI has these tabs:
+- **Before:** prepare a session and read the rules, then start listening.
+- **Profile:** the interview questions and your themes, editable (title, description, kind, weight).
+- **During:** the live transcript (speaker-coloured), with items appearing about a minute after each window. Hits and Claude's notes are pinned at the top. Speaker chips are click-to-rename. There are **Prep my question** and **Mark this moment** buttons.
+- **After:** the debrief, the "For me" ranking, the timeline, marks, the full transcript and a Markdown export. A **Search** tab covers all sessions.
+
+Mark items **Useful**, **Not for me** or **I used this** to build the relevance evaluation set.
+
+### 4. Recordings and after the talk
+
+```sh
+tl process talk.mp4 --title "Panel: inference at scale" [--prime …] [--lang auto] [--no-cloud]
+tl process talk.wav --no-llm                               # transcript only; LLM later:
+tl extract    data/sessions/<id>.sqlite                    # (re)runs pending/failed windows (+ relevance, escalation)
+tl relevance  data/sessions/<id>.sqlite                    # re-score against the current profile
+tl escalate   data/sessions/<id>.sqlite <item id>          # Claude takeaway (+ hook) for one item
+tl question   data/sessions/<id>.sqlite [--at 1830]        # question drafts from the last 4 minutes before --at
+tl debrief    data/sessions/<id>.sqlite                    # ranked takeaways, who to talk to, follow-ups
+tl cloud-log  data/sessions/<id>.sqlite [--full]           # what was sent to Claude and what it cost
+tl search     data/sessions/<id>.sqlite speculative decoding
+tl search     all speculative decoding                     # every session
+tl speaker    data/sessions/<id>.sqlite 2 "Ada Lovelace"   # manual slot → name (wins over intros)
+tl report     data/sessions/<id>.sqlite -o -               # re-render the report
+tl eval relevance data/sessions/<id>.sqlite -k 10           # precision@10 of "for me" against your labels
+```
+
+The report contains:
+- **Debrief** (Claude): takeaways that cite their sources, who to talk to with an opener, and follow-ups.
+- **For me:** items ranked by relevance to your profile, with the reason and the verbatim evidence.
+- **Speakers**, **Notes** (Claude takeaways, hooks, questions), **Top items** by generic importance, **Timeline**, **Quotes**, **Marked moments**.
+- **Transcript:** the full speaker-attributed text.
+
+Quotes and evidence are copied from stored segments; the models only point at segment ids. Hooks follow the plan's template: "*Speaker* said *A* at mm:ss; your *B* addresses it because *C*."
+
+`tl process` doesn't need the model servers to be running. Without llama-server the session is transcribed and its windows stay pending until `tl extract`. Without the embedding server or a profile, relevance is skipped.
+
+## M0 benchmarks
+
+```sh
+tl bench rtf        data/eval/ES2004a-10min.wav
+tl bench diar       data/eval/ES2004a-10min.wav --ref data/eval/ES2004a.rttm [--profile offline|low|very-low|ultra] \
+                    [--onset .3 --offset .2 --min-off 1 --pad .15 --median 11]
+tl bench contention data/eval/ES2004a-10min.wav --max-secs 300    # needs llama-server
+tl bench lid        talk.mp3 [--secs 20]                          # language ID
+tl eval wer --ref ref.txt --hyp hyp.txt
+```
+
+### Results (Ryzen 7 7735HS, Radeon 680M, 2026-10-01)
+
+AMI ES2004a, Mix-Headset recording, 4 speakers.
+
+| Measurement | Result |
+|---|---|
+| Multitalker ASR + diarization, 10 min | **RTF 0.32** (3.1× real time), 1.5 GB peak RSS, stable over time |
+| ASR threads 4 / 6 / 8 | RTF 0.34 / 0.32 / 0.32: memory-bound, extra threads don't help |
+| Diarization only (Nemotron-3, offline profile) | RTF 0.03 |
+| DER, default binarization (onset 0.5, no padding) | 31.6% (miss 30.9%, FA 0.5%, confusion 0.2%) |
+| DER, `--onset .3 --offset .2 --min-off 1 --pad .15 --median 11` | **12.4%** (miss 8.2%, FA 3.4%, confusion 0.8%) |
+| LLM alone (Qwen3-4B Q4_K_M, Vulkan) | 22 tok/s generation, ~250 tok/s prompt |
+| **ASR while the LLM generates nonstop** | **RTF 0.57 (+94%)**, LLM 19 tok/s (−12%) → M0 exit criterion (< 0.7) **PASS** |
+| Real pipeline, 10 min (LLM runs once per window) | ASR RTF 0.44; 9/9 windows extracted; ~360-token system prefix reused from KV cache |
+
+Takeaways:
+- **The plan's main risk is real.** Memory-bandwidth contention nearly doubles ASR time when the iGPU is decoding. File mode doesn't care. Live mode (M3) still has headroom, but the LLM should stay low-duty (one call per window, short outputs), as the plan says.
+- **Open question 1 is answered by the library.** parakeet-rs drives the multitalker ASR with Nemotron-3 (8 slots), and its Sortformer loader rejects v2/v2.1 exports, so Candidate A isn't an option with this stack.
+- **Diarizer misses come from binarization, not speaker confusion.** Confusion stays under 1%. The low-threshold, gap-filling settings above are a good starting point when DER matters. The multitalker ASR consumes raw diarizer probabilities, so these settings don't affect transcription.
+
+### Later measurements (2026-10-03)
+
+| Measurement | Result |
+|---|---|
+| Multilingual path (Nemotron 3.5 int8 + diarizer), Italian audiobook, 3 min | RTF 0.66, language ID 100% `it` in 6.7 s |
+| Language ID, German audiobook / English AMI | `de` 100% / `en` (the model tags no English: see notes) |
+| Multilingual path on 3 min of 4-speaker AMI | 4 slots, talk-time split close to the multitalker path's |
+| Live mode, 150 s played into a virtual sink | ~0.7 s behind the source; items a few seconds after each 60–120 s window closes |
+| Relevance on AMI (synthetic designer profile) | usability/design claims scored 0.9, off-topic items ≤ 0.3 |
+
+The multilingual path is about twice as slow as the English one (RTF 0.66 vs 0.32), and LLM contention nearly doubled ASR time in M0. Live non-English sessions may therefore run close to real time while the LLM is busy. Watch the lag shown in the UI; `--threads` and a lighter LLM duty are the levers.
+
+## Design notes and deviations from the plan
+
+- **Spans are segment-id ranges** (`segs: [first, last]`), not seconds. A 4B model points at `#ids` far more reliably than at timestamps. Timestamps are derived from the ranges, so quotes are still pointers into the transcript.
+- **The extraction schema is enforced by llama-server's grammar.** Keys are ordered with the summary first, and every string has a `maxLength`. Without those caps the 4B model sometimes ran on until `max_tokens`. A window that fails twice is marked `failed`, and `tl extract` retries it.
+- **Relevance has two stages.**
+  - All claims, asks and quotes are embedded and compared with the themes. A window's top 5 items with similarity ≥ 0.35 go to the local LLM, which scores them per theme with the profile as a fixed prefix (kept in llama-server's cache; `-np 2` gives extraction and relevance a slot each).
+  - `for_me` = max(score × weight). An ask that matches a `capability` theme is flagged; that, or `for_me` ≥ 0.7, triggers escalation.
+  - Items keep their embedding similarities (`sim`) and their matched corpus chunks (`chunks`) in `relevance_json`.
+- **No sqlite-vec.** A profile corpus is a few hundred chunks, so a brute-force cosine over vectors held in memory is instant. That avoids a native extension.
+- **One SQLite file per session, no global index.** Cross-session search opens each session file. This is simple and never out of sync; revisit if you collect thousands of sessions.
+- **Claude calls** go over raw HTTP; there is no official Rust SDK.
+  - The model is `claude-opus-5-5` at effort `medium` (adaptive thinking is always on for that model), with structured outputs (`output_config.format`) and `fallbacks: "default"` for safety declines.
+  - The system block (instructions + profile) carries `cache_control`, so repeated calls in a session read it from the cache. Task instructions go in the user turn so the prefix stays identical.
+  - Each call is checked against `session_budget_usd` using an estimate (full-price input + 30% of `max_tokens` as output), and logged in the session's `cloud_call` table and in `data/cloud-log.jsonl`. Priming and distillation calls have no session, so they go only to the JSONL log.
+- **Speaker naming:**
+  - Introductions picked up by the local LLM are fuzzy-matched against primed names. A match gets the agenda's spelling and confidence 0.75, above a bare intro's 0.6. A talk with one expected speaker names the slot with more than 60% of the talk time at the end of the session.
+  - Manual names always win.
+- **Multilingual path (M6).** Nemotron 3.5 is a single stream with no speaker conditioning, so overlap can't be separated. Words are held until the streaming diarizer (low-latency profile, about 1 s) covers them. Each word then takes the slot most active during it and is flagged `overlap` when a second slot is substantially active.
+- **Language ID findings.**
+  - The model's inline language tags give the language. In `auto` mode the 3.5 export tags Italian and German but emits **no tag for English**, so plenty of decoded text with no tag is taken as English.
+  - The tokenizer sometimes emits the word boundary `▁` as a piece of its own; it must start the next word.
+- **Live capture uses a recorder subprocess** (`pw-record --raw`, `parec --raw`, `arecord`, or ffmpeg/pulse) instead of cpal, so the build needs no ALSA headers.
+  - A reader thread drains it continuously. If the ASR falls behind, audio queues in memory instead of being dropped; the lag is shown in the UI and logged.
+  - There is no VAD-based silence skipping: it would shift the streaming models' timeline. Silence costs CPU but does not break anything.
+- **The web UI** is a single file embedded in the binary (no CDN, so it works offline at a venue) and is served on localhost only. POSTs require an `X-TL` header and a local `Host`, so other web pages can't drive it.
+- **Priming with the local 4B model is approximate.** On the test page it invented an affiliation and a "Chatham House rule". Grounding against the page text removes such fields, and the rules verdict needs a verbatim excerpt behind it. `--cloud` reads long pages better.
+- **Segmenter details:**
+  - The streaming ASR returns per-chunk word deltas.
+  - Word pieces and punctuation can arrive about 2 s after their word. They are glued onto the speaker's pending words, and a quiet speaker's pending words are flushed after 3 s.
+  - `tl bench rtf` checks that the segments reproduce the model's own per-slot transcript.
+  - parakeet-rs drops immediate word repeats ("I'm I'm") from its word list, and segments inherit that.
+- **parakeet-rs 0.3.8 caveat:** `Sortformer::feed()` fails with the offline profile ("non-contiguous layout"). The DER bench uses `diarize()`; the multilingual path streams with the low-latency profile, which works.
+- **Build caveat:** ort and reqwest both use rustls, so the build doesn't need `openssl-devel`.
+
+## Layout
+
+```
+src/audio/          AudioSource trait; FileSource (ffmpeg), MicSource (recorder subprocess), WAV writer,
+                    PrefixedSource (read-ahead for language ID)
+src/asr/            SpeechEngine trait; multitalker Transcriber (en); multilingual.rs (Nemotron 3.5 + diarizer
+                    merge, language ID); SegmentBuilder
+src/store/          SQLite schema (session, speaker, segment, window, item, mark, label, cloud_call, debrief, FTS5)
+src/window.rs       60–120 s window builder
+src/llm/            llama-server client (JsonModel trait); extraction prompt + JSON schema
+src/items.rs        extraction → validated items, verbatim quotes, speaker-intro proposals
+src/embed.rs        embedding client (llama-server --embedding)
+src/profile.rs      profile.toml, corpus (chunks + embeddings), distillation
+src/relevance.rs    embedding prefilter + LLM theme scoring, precision@k
+src/cloud.rs        Claude Messages API client: caching, structured output, cost, budget, call log
+src/escalate.rs     takeaways, hooks, question drafts, debrief
+src/prime.rs        event pages → speakers, recording rules (verbatim), shortlist
+src/pipeline.rs     session runner for files and the microphone; Analyzer (extract → relevance → escalate)
+src/server.rs       local web UI + JSON API; src/ui/index.html
+src/search.rs       session listing and cross-session search
+src/report.rs       Markdown report
+src/bench/          RTF, DER (+RTTM), WER, ASR/LLM contention
+```
+
+## Tests
+
+```sh
+cargo test                                               # unit tests (incl. a mock Claude API and the web API), no models needed
+TL_MODELS_DIR=models cargo test --release -- --ignored   # end to end on the first 60 s of real audio
+```
+
+## Model licences
+
+- Diarizer: Nemotron-3 Diarization ONNX, OpenMDW-1.1 (see `models/diar/LICENSE`).
+- ASR: multitalker-parakeet. The plan lists the NVIDIA Open Model License; verify on the model card.
+- Multilingual ASR: Nemotron 3.5 streaming int8 export, OpenMDW-1.1 per its model card; verify.
+- LLM: Qwen3, Apache-2.0. Embeddings: Qwen3-Embedding-0.6B, Apache-2.0.
+
+Re-check all of them before any product use, as the plan says.

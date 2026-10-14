@@ -1,0 +1,72 @@
+# Copy to config.toml (read automatically from the working directory) or pass --config.
+# Every key is optional; these are the defaults.
+
+[models]
+asr_dir = "models/asr"                              # encoder(.int8).onnx, decoder_joint(.int8).onnx, tokenizer.model
+diar_onnx = "models/diar/nemotron3_diar_v3.onnx"    # Nemotron-3 Diarization (Sortformer v3)
+multilingual_dir = "models/asr-ml"                  # Nemotron 3.5 streaming ASR (non-English, language ID)
+
+[asr]
+threads = 6          # ONNX Runtime intra-op threads; ASR is memory-bound, 4–8 perform alike
+max_speakers = 8     # diarizer slots to track (1–8)
+latency = "normal"   # normal (1.12 s) | low (0.56 s) | very-low (0.16 s)   (English multitalker path)
+language = "en"      # en | it | de | fr | … | auto (priming hint, else language ID on the first seconds)
+lid_secs = 20.0      # audio used for language ID
+
+[segment]
+max_gap_secs = 0.8        # pause that ends a segment
+max_secs = 20.0           # hard cap on segment length
+min_words_sentence = 3    # sentence punctuation ends a segment once it has this many words
+idle_flush_secs = 3.0     # close a quiet speaker's pending segment after this long
+
+[window]
+min_secs = 60.0      # a window may close at a pause or speaker change after this long
+max_secs = 120.0     # and always closes before this long
+pause_secs = 1.5
+
+[llm]
+url = "http://127.0.0.1:8080"                 # llama-server
+model = "Qwen3-4B-Instruct-2507-Q4_K_M"      # label only; llama-server reports the real one
+max_tokens = 700
+temperature = 0.2
+timeout_secs = 300
+
+[embed]
+url = "http://127.0.0.1:8081"                # llama-server --embedding (scripts/start-servers.sh)
+timeout_secs = 60
+query_instruction = "Given a statement made at a talk, retrieve the parts of a personal profile it relates to"
+
+[profile]
+dir = "data/profile"     # profile.toml (curated, editable) + corpus.sqlite (your documents, embedded)
+chunk_chars = 1200
+prefilter_sim = 0.35     # items at least this similar to a theme go to the LLM for scoring…
+prefilter_top = 5        # …at most this many per window
+hit_score = 0.7          # "for me" score that pins an item and can trigger cloud escalation
+
+[cloud]
+enabled = true                     # master switch; credentials: ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN)
+base_url = "https://api.anthropic.com"
+model = "claude-opus-5-5"
+effort = "medium"                  # low | medium | high | xhigh | max
+max_tokens = 8000                  # includes thinking
+timeout_secs = 300
+session_budget_usd = 1.0           # estimated before each call; calls that would exceed it are refused
+auto_escalate = true               # takeaway/hook for hits without asking
+max_auto_per_session = 12
+debrief = true                     # end-of-session debrief when a session finishes
+
+[priming]
+dir = "data/primes"
+use_cloud = false        # read event pages with Claude instead of the local LLM
+local_max_chars = 14000  # page text cap for the local LLM (its context is small)
+
+[live]
+backend = "auto"         # auto | pw-record | parec | arecord | ffmpeg
+# device = "alsa_input.usb-…"   # capture device (backend-specific); default input when unset
+max_lag_secs = 8.0       # warn when the ASR falls this far behind the microphone
+
+[ui]
+bind = "127.0.0.1:7878"  # keep it on localhost
+
+[storage]
+sessions_dir = "data/sessions"

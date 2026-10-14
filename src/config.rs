@@ -1,0 +1,384 @@
+//! Runtime configuration, loaded from TOML (`config.toml` by default) with built-in defaults.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub models: ModelsConfig,
+    pub asr: AsrConfig,
+    pub segment: SegmentConfig,
+    pub window: WindowConfig,
+    pub llm: LlmConfig,
+    pub embed: EmbedConfig,
+    pub profile: ProfileConfig,
+    pub cloud: CloudConfig,
+    pub priming: PrimingConfig,
+    pub live: LiveConfig,
+    pub ui: UiConfig,
+    pub storage: StorageConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ModelsConfig {
+    /// Directory with encoder(.int8).onnx, decoder_joint(.int8).onnx, tokenizer.model.
+    pub asr_dir: PathBuf,
+    /// Nemotron-3 Diarization (Sortformer v3) ONNX.
+    pub diar_onnx: PathBuf,
+    /// Nemotron 3.5 multilingual streaming ASR (encoder.onnx(.data), decoder_joint.onnx,
+    /// tokenizer.model), used for non-English sessions and language ID.
+    pub multilingual_dir: PathBuf,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            asr_dir: "models/asr".into(),
+            diar_onnx: "models/diar/nemotron3_diar_v3.onnx".into(),
+            multilingual_dir: "models/asr-ml".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Latency {
+    /// 1.12 s chunks, best accuracy.
+    Normal,
+    /// 0.56 s chunks.
+    Low,
+    /// 0.16 s chunks.
+    VeryLow,
+}
+
+impl Latency {
+    pub fn to_parakeet(self) -> parakeet_rs::LatencyMode {
+        match self {
+            Latency::Normal => parakeet_rs::LatencyMode::Normal,
+            Latency::Low => parakeet_rs::LatencyMode::Low,
+            Latency::VeryLow => parakeet_rs::LatencyMode::VeryLow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AsrConfig {
+    /// ONNX Runtime intra-op threads for ASR + diarization.
+    pub threads: usize,
+    /// Diarizer slots to track (1..=8).
+    pub max_speakers: usize,
+    pub latency: Latency,
+    /// `en` (multitalker ASR), a language code such as `it` or `de-DE` (multilingual ASR +
+    /// separate diarization), or `auto` (language ID on the first `lid_secs` of audio).
+    pub language: String,
+    /// Seconds of audio used for language ID when `language = "auto"`.
+    pub lid_secs: f64,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            threads: 6,
+            max_speakers: 8,
+            latency: Latency::Normal,
+            language: "en".into(),
+            lid_secs: 20.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SegmentConfig {
+    /// Flush a segment when the gap between consecutive words exceeds this.
+    pub max_gap_secs: f64,
+    /// Hard cap on segment duration.
+    pub max_secs: f64,
+    /// Sentence punctuation flushes a segment only once it has this many words.
+    pub min_words_sentence: usize,
+    /// Flush a speaker's pending words once the stream is this far past their last word
+    /// (must exceed the ASR latency, ~2.3 s in normal mode).
+    pub idle_flush_secs: f64,
+}
+
+impl Default for SegmentConfig {
+    fn default() -> Self {
+        Self {
+            max_gap_secs: 0.8,
+            max_secs: 20.0,
+            min_words_sentence: 3,
+            idle_flush_secs: 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    /// A window may close once it spans at least this long...
+    pub min_secs: f64,
+    /// ...and must close once it spans this long.
+    pub max_secs: f64,
+    /// Pause between segments that counts as a natural cut point.
+    pub pause_secs: f64,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            min_secs: 60.0,
+            max_secs: 120.0,
+            pause_secs: 1.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// llama-server base URL.
+    pub url: String,
+    /// Label stored in session metadata (llama-server serves whatever it was started with).
+    pub model: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub timeout_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:8080".into(),
+            model: "Qwen3-4B-Instruct-2507-Q4_K_M".into(),
+            max_tokens: 700,
+            temperature: 0.2,
+            timeout_secs: 300,
+        }
+    }
+}
+
+/// Embedding server: a second llama-server started with `--embedding` (M2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EmbedConfig {
+    pub url: String,
+    pub timeout_secs: u64,
+    /// Instruction prepended to query texts (Qwen3-Embedding format); documents are
+    /// embedded without it. Empty for models that take no instruction.
+    pub query_instruction: String,
+}
+
+impl Default for EmbedConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:8081".into(),
+            timeout_secs: 60,
+            query_instruction:
+                "Given a statement made at a talk, retrieve the parts of a personal profile it relates to"
+                    .into(),
+        }
+    }
+}
+
+/// The "me" profile and relevance scoring (M2).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    /// Holds `profile.toml` (curated, hand-editable) and `corpus.sqlite` (chunks + embeddings).
+    pub dir: PathBuf,
+    /// Target corpus chunk size in characters.
+    pub chunk_chars: usize,
+    /// An item is sent to the LLM for theme scoring when its best theme similarity is at
+    /// least this...
+    pub prefilter_sim: f64,
+    /// ...and it is among the window's `prefilter_top` most similar items.
+    pub prefilter_top: usize,
+    /// `for_me` score from which an item counts as a hit (live pin, cloud escalation).
+    pub hit_score: f64,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            dir: "data/profile".into(),
+            chunk_chars: 1200,
+            prefilter_sim: 0.35,
+            prefilter_top: 5,
+            hit_score: 0.7,
+        }
+    }
+}
+
+/// Cloud escalation to Claude (M5). Needs `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    /// Master switch; with it off nothing ever leaves the machine.
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    /// `low` | `medium` | `high` | `xhigh` | `max`.
+    pub effort: String,
+    pub max_tokens: u32,
+    pub timeout_secs: u64,
+    /// Hard cap on spend per session, in USD (estimated before each call).
+    pub session_budget_usd: f64,
+    /// Escalate hits automatically (relevance above `profile.hit_score`, or an ask that
+    /// matches a capability).
+    pub auto_escalate: bool,
+    /// At most this many automatic escalations per session.
+    pub max_auto_per_session: usize,
+    /// Write an end-of-session debrief when a session finishes.
+    pub debrief: bool,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            max_tokens: 8000,
+            timeout_secs: 300,
+            session_budget_usd: 1.0,
+            auto_escalate: true,
+            max_auto_per_session: 12,
+            debrief: true,
+        }
+    }
+}
+
+/// Event priming (M4).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PrimingConfig {
+    /// Where `tl prime` writes session.json files.
+    pub dir: PathBuf,
+    /// Extract event details with Claude instead of the local LLM (public web text only).
+    pub use_cloud: bool,
+    /// Page text sent to the local LLM is cut to this many characters (its context is small).
+    pub local_max_chars: usize,
+}
+
+impl Default for PrimingConfig {
+    fn default() -> Self {
+        Self {
+            dir: "data/primes".into(),
+            use_cloud: false,
+            local_max_chars: 14_000,
+        }
+    }
+}
+
+/// Live microphone capture (M3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LiveConfig {
+    /// `auto` | `pw-record` | `parec` | `arecord` | `ffmpeg`.
+    pub backend: String,
+    /// Capture device (backend-specific name); default input when unset.
+    pub device: Option<String>,
+    /// Warn when the ASR falls this far behind the microphone.
+    pub max_lag_secs: f64,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            backend: "auto".into(),
+            device: None,
+            max_lag_secs: 8.0,
+        }
+    }
+}
+
+/// Local web UI.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Address to listen on; keep it on localhost.
+    pub bind: String,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:7878".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub sessions_dir: PathBuf,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            sessions_dir: "data/sessions".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Load `path` if given, else `./config.toml` if present, else defaults.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = match path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let p = PathBuf::from("config.toml");
+                if !p.exists() {
+                    return Ok(Self::default());
+                }
+                p
+            }
+        };
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_toml_keeps_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [asr]
+            threads = 4
+            latency = "low"
+            [llm]
+            url = "http://localhost:9999"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.asr.threads, 4);
+        assert_eq!(cfg.asr.latency, Latency::Low);
+        assert_eq!(cfg.asr.max_speakers, 8);
+        assert_eq!(cfg.llm.url, "http://localhost:9999");
+        assert_eq!(cfg.window.min_secs, 60.0);
+        assert_eq!(cfg.asr.language, "en");
+        assert_eq!(cfg.cloud.model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn example_config_parses_and_matches_defaults() {
+        let cfg: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let d = Config::default();
+        assert_eq!(cfg.profile.prefilter_sim, d.profile.prefilter_sim);
+        assert_eq!(cfg.cloud.session_budget_usd, d.cloud.session_budget_usd);
+        assert_eq!(cfg.embed.query_instruction, d.embed.query_instruction);
+        assert_eq!(cfg.ui.bind, d.ui.bind);
+    }
+}

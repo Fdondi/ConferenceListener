@@ -1,0 +1,35 @@
+# Talk Listener profile: who you are, in a form the models can match talks against.
+# Copy to data/profile/profile.toml (`tl profile init` does it), or let
+# `tl profile distill` propose one from your documents (`tl profile add ~/cv.pdf …`).
+#
+# kind: interest (want to learn) | capability (can offer) | goal (trying to achieve) | problem (working on)
+# id: stable slug; scores are stored under it. weight: scales relevance (0 disables).
+# Keep it to ~10–20 specific themes: this text is the static prompt prefix for every call.
+
+name = "Your Name"
+summary = "Two or three sentences on what you do, where, and what you are looking for right now."
+
+[[theme]]
+id = "llm-inference"
+kind = "interest"
+title = "Efficient LLM inference"
+description = "Speculative decoding, quantization and batching for serving large language models cheaply."
+
+[[theme]]
+id = "rust-audio"
+kind = "capability"
+title = "Real-time speech pipelines in Rust"
+description = "Built a local streaming ASR and diarization pipeline in Rust that runs on a laptop CPU."
+
+[[theme]]
+id = "job-search"
+kind = "goal"
+title = "Next role in ML systems"
+description = "Looking for a senior ML systems or inference engineering role in Zurich or remote."
+weight = 1.2
+
+[[theme]]
+id = "eval-small-models"
+kind = "problem"
+title = "Evaluating small local models"
+description = "How to measure extraction quality of 3–4B models on noisy speech transcripts."

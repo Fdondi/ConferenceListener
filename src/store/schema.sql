@@ -1,0 +1,128 @@
+-- One SQLite file per session. Timestamps are seconds from the start of the audio.
+PRAGMA user_version = 2;
+
+CREATE TABLE IF NOT EXISTS session (
+    id              TEXT PRIMARY KEY,
+    title           TEXT NOT NULL,
+    source_mode     TEXT NOT NULL,          -- 'file' | 'mic'
+    source_path     TEXT,
+    started_at      TEXT NOT NULL,          -- RFC 3339
+    duration_secs   REAL,
+    language        TEXT,
+    event_meta_json TEXT NOT NULL DEFAULT '{}',
+    asr_model       TEXT,
+    diar_model      TEXT,
+    llm_model       TEXT
+);
+
+-- Diarizer slot -> name. source: 'priming' | 'self-intro' | 'moderator-intro' | 'manual'
+CREATE TABLE IF NOT EXISTS speaker (
+    session_id  TEXT NOT NULL,
+    slot        INTEGER NOT NULL,
+    name        TEXT,
+    confidence  REAL NOT NULL DEFAULT 0,
+    source      TEXT,
+    PRIMARY KEY (session_id, slot)
+);
+
+CREATE TABLE IF NOT EXISTS segment (
+    id           INTEGER PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    slot         INTEGER NOT NULL,
+    t_start      REAL NOT NULL,
+    t_end        REAL NOT NULL,
+    text         TEXT NOT NULL,
+    lang         TEXT,
+    confidence   REAL,
+    overlap_flag INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS segment_time ON segment (session_id, t_start);
+
+-- Topic windows fed to the local LLM. Segments seg_first..=seg_last belong to the window.
+CREATE TABLE IF NOT EXISTS window (
+    id           INTEGER PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    t_start      REAL NOT NULL,
+    t_end        REAL NOT NULL,
+    seg_first    INTEGER NOT NULL,
+    seg_last     INTEGER NOT NULL,
+    summary_line TEXT,
+    status       TEXT NOT NULL DEFAULT 'pending'   -- 'pending' | 'done' | 'failed'
+);
+
+-- type ∈ {claim, ask, quote} (local LLM, per window) and {takeaway, hook, question} (cloud)
+CREATE TABLE IF NOT EXISTS item (
+    id             INTEGER PRIMARY KEY,
+    window_id      INTEGER NOT NULL REFERENCES window(id),
+    type           TEXT NOT NULL,
+    text           TEXT NOT NULL,
+    slot           INTEGER,
+    span_refs_json TEXT NOT NULL,   -- {"segment_ids":[..],"t0":..,"t1":..}
+    relevance_json TEXT NOT NULL,   -- {"importance":0.7, "for_me":0.8, "themes":{..}, "sim":{..}, ...}
+    escalated      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS item_window ON item (window_id);
+
+-- Unused in session files: the profile corpus lives in <profile.dir>/corpus.sqlite.
+CREATE TABLE IF NOT EXISTS profile_chunk (
+    id        INTEGER PRIMARY KEY,
+    text      TEXT NOT NULL,
+    embedding BLOB
+);
+
+-- "Mark this moment" (live) or manual bookmarks.
+CREATE TABLE IF NOT EXISTS mark (
+    id         INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    t          REAL NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- My judgement of an item, for relevance evaluation: 'useful' | 'not_useful' | 'used'.
+CREATE TABLE IF NOT EXISTS label (
+    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+    label   TEXT NOT NULL,
+    at      TEXT NOT NULL
+);
+
+-- Every cloud call: exactly what left the device, and what it cost.
+CREATE TABLE IF NOT EXISTS cloud_call (
+    id            INTEGER PRIMARY KEY,
+    session_id    TEXT NOT NULL,
+    at            TEXT NOT NULL,
+    purpose       TEXT NOT NULL,          -- 'takeaway' | 'question' | 'debrief' | ...
+    model         TEXT NOT NULL,
+    request_json  TEXT NOT NULL,
+    response_text TEXT,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read    INTEGER NOT NULL DEFAULT 0,
+    cache_write   INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL NOT NULL DEFAULT 0,
+    ok            INTEGER NOT NULL,
+    error         TEXT
+);
+
+-- End-of-session debrief (cloud): ranked takeaways, hooks per speaker, follow-ups.
+CREATE TABLE IF NOT EXISTS debrief (
+    session_id TEXT PRIMARY KEY,
+    json       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS segment_fts USING fts5(text, content='segment', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS segment_ai AFTER INSERT ON segment BEGIN
+    INSERT INTO segment_fts (rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS segment_ad AFTER DELETE ON segment BEGIN
+    INSERT INTO segment_fts (segment_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS item_fts USING fts5(text, content='item', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS item_ai AFTER INSERT ON item BEGIN
+    INSERT INTO item_fts (rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS item_ad AFTER DELETE ON item BEGIN
+    INSERT INTO item_fts (item_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
