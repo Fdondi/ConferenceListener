@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use super::SAMPLE_RATE;
 
@@ -20,6 +20,28 @@ impl WavWriter {
             samples: 0,
         };
         w.header()?;
+        Ok(w)
+    }
+
+    /// Continue an existing WAV written by this writer: new samples are appended to its
+    /// data chunk and the header sizes are updated in `finish`.
+    pub fn append(path: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening {} for append", path.display()))?;
+        // The header this writer produces is always 44 bytes; anything shorter was
+        // not written by us.
+        let len = file.metadata()?.len();
+        if len < 44 {
+            bail!("{} is not a WAV written here", path.display());
+        }
+        let mut w = Self {
+            out: BufWriter::new(file),
+            samples: ((len - 44) / 2) as u32,
+        };
+        w.out.seek(SeekFrom::End(0))?;
         Ok(w)
     }
 
@@ -62,6 +84,22 @@ impl WavWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appends_to_an_existing_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.wav");
+        let mut w = WavWriter::create(&p).unwrap();
+        w.write(&[0.0, 0.5, -0.5, 1.0]).unwrap();
+        w.finish().unwrap();
+        let mut w = WavWriter::append(&p).unwrap();
+        w.write(&[0.25, -0.25]).unwrap();
+        w.finish().unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(b.len(), 44 + 12);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36 + 12);
+        assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 12);
+    }
 
     #[test]
     fn writes_valid_header() {

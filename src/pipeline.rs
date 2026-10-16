@@ -5,8 +5,10 @@
 //!  main thread: store segments → WindowBuilder → store windows ──ids────┼─► LLM thread (Analyzer):
 //!                                                                      │   accumulate windows into
 //!                                                                      │   ~10-minute spans → digest:
-//!                                                                      │   curated summary + ≤2 each
-//!                                                                      │   of quotes / claims / questions
+//!                                                                      │   append to the running
+//!                                                                      │   summary (full rewrite on
+//!                                                                      │   compaction) + ≤2 each of
+//!                                                                      │   quotes / claims / questions
 //!                                                                      │   → relevance (M2)
 //!                                                                      │   → cloud escalation (M5)
 //! ```
@@ -34,7 +36,7 @@ use crate::prime::Prime;
 use crate::profile::Profile;
 use crate::relevance::RelevanceCtx;
 use crate::report;
-use crate::store::{SessionMeta, Store, WindowRow};
+use crate::store::{DigestRow, SegmentRow, SessionMeta, Store, WindowRow};
 use crate::text::slug;
 use crate::vocab::{VocabBias, VocabTally};
 use crate::window::{ClosedWindow, WindowBuilder, WindowSeg};
@@ -71,6 +73,8 @@ pub struct LiveOptions {
     pub keep_audio: bool,
     /// Print segments to stdout as they are transcribed.
     pub echo: bool,
+    /// Continue the session in `db` (id from a previous Ctrl-C) instead of starting one.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -256,9 +260,10 @@ impl Analyzer {
             .map(|c| Escalator::new(c, self.profile.as_ref(), self.rel.as_ref()))
     }
 
-    /// Digest one span of windows: fold the new transcript into the curated summary and
-    /// keep at most two claims, questions and quotes. LLM failures leave the span's
-    /// windows pending and are not fatal; storage errors are.
+    /// Digest one span of windows: update the running summary — usually by appending the
+    /// new material plus a few exact edits, a full rewrite on compaction — and keep at
+    /// most two claims, questions and quotes. LLM failures leave the span's windows
+    /// pending and are not fatal; storage errors are.
     pub fn digest(
         &self,
         store: &mut Store,
@@ -272,9 +277,26 @@ impl Analyzer {
         let segments = store.segments_in_range(first.seg_first, last.seg_last)?;
         let speakers = store.speakers()?;
         let prev = store.latest_summary()?.unwrap_or_default();
-        match digest::run_digest(llm, &prev, &segments, &speakers, &self.expected) {
-            Ok((d, timings)) => {
-                let built = items::build_digest(first, &segments, &d);
+        // Past stretches stay in the prompt as a stable prefix until the budget forces
+        // a compaction; the plan is rebuilt from the stored digest rows, so live runs
+        // and resumes see the same epochs.
+        let blocks = past_stretch_blocks(store)?;
+        let incoming = digest::est_tokens(&digest::stretch_block(&segments));
+        let (prefix, compact) =
+            digest::plan_prefix(&blocks, incoming, self.cfg.digest.compact_tokens);
+        let rewrite = prev.trim().is_empty()
+            || compact
+            || digest::word_count(&prev) > digest::SUMMARY_REWRITE_WORDS;
+        if compact {
+            tracing::info!(
+                "digest: transcript prefix over budget ({} tokens), compacting with a full rewrite",
+                self.cfg.digest.compact_tokens
+            );
+        }
+        match digest::run_digest(llm, &prev, &prefix, &segments, &speakers, &self.expected, rewrite)
+        {
+            Ok((d, applied, timings)) => {
+                let built = items::build_digest(first, &segments, &applied.summary, &d);
                 for p in &built.speakers {
                     let (name, confidence) =
                         match self.prime.as_ref().and_then(|pr| pr.match_speaker(&p.name)) {
@@ -291,15 +313,20 @@ impl Analyzer {
                     last.t_end,
                     first.id,
                     &ids,
-                    &built.summary,
+                    &applied.summary,
                     &built.items,
                 )?;
                 stats.add(&timings);
                 tracing::info!(
-                    "digest [{}–{}]: {} items, {:.1} tok/s, prompt {} (cached {})",
+                    "digest [{}–{}]: {} items, {} (+{} appends, {} edits, {} misses), \
+                     {:.1} tok/s, prompt {} (cached {})",
                     fmt_ts(first.t_start),
                     fmt_ts(last.t_end),
                     built.items.len(),
+                    if d.rewrite { "rewrite" } else { "update" },
+                    d.appends.len(),
+                    applied.edits_applied,
+                    applied.edits_skipped,
                     timings.predicted_per_second,
                     timings.prompt_n,
                     timings.cache_n
@@ -373,6 +400,40 @@ fn name_main_speaker(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The transcript block of one past digest, byte-identical to what that digest's prompt
+/// carried: the same segments rendered by the same formatter.
+fn stretch_segments(store: &Store, row: &DigestRow) -> Result<Vec<SegmentRow>> {
+    let windows = store.windows()?;
+    let in_span: Vec<&WindowRow> = windows
+        .iter()
+        .filter(|w| w.t_start >= row.t_start && w.t_end <= row.t_end)
+        .collect();
+    let (Some(first), Some(last)) = (in_span.first(), in_span.last()) else {
+        return Ok(Vec::new());
+    };
+    store.segments_in_range(first.seg_first, last.seg_last)
+}
+
+/// One `(token estimate, text)` block per past digest, oldest first. Rebuilt from the
+/// stored digest rows on every digest, so the prefix plan needs no persisted state.
+fn past_stretch_blocks(store: &Store) -> Result<Vec<(usize, String)>> {
+    let mut blocks = Vec::new();
+    for row in store.digests()? {
+        let segs = stretch_segments(store, &row)?;
+        if segs.is_empty() {
+            continue;
+        }
+        let b = format!(
+            "Stretch [{}–{}]:\n{}",
+            fmt_ts(row.t_start),
+            fmt_ts(row.t_end),
+            digest::stretch_block(&segs)
+        );
+        blocks.push((digest::est_tokens(&b), b));
+    }
+    Ok(blocks)
+}
+
 enum AsrMsg {
     Segment(Segment),
     Progress(f64),
@@ -389,6 +450,8 @@ struct SessionSpec {
     use_llm: bool,
     use_cloud: bool,
     echo: bool,
+    /// Continue the session in `db` (which must exist) instead of creating a new one.
+    resume: bool,
 }
 
 pub fn process_file(cfg: &Config, opts: &ProcessOptions) -> Result<ProcessOutcome> {
@@ -412,6 +475,7 @@ pub fn process_file(cfg: &Config, opts: &ProcessOptions) -> Result<ProcessOutcom
             use_llm: !opts.no_llm,
             use_cloud: !opts.no_cloud,
             echo: false,
+            resume: false,
         },
         Box::new(source),
         None,
@@ -429,7 +493,11 @@ pub fn live_session(
         .clone()
         .or_else(|| opts.prime.as_ref().map(|p| p.title.clone()))
         .unwrap_or_else(|| "live session".into());
-    let db = opts.db.clone().unwrap_or_else(|| default_db(cfg, &title));
+    let db = match (&opts.resume, &opts.db) {
+        (_, Some(db)) => db.clone(),
+        (true, None) => anyhow::bail!("resuming needs a session database (`tl live --resume <id>`)"),
+        (false, None) => default_db(cfg, &title),
+    };
     let keep = opts
         .keep_audio
         .then(|| crate::audio::mic::retained_audio_path(&db));
@@ -448,6 +516,7 @@ pub fn live_session(
             use_llm: !opts.no_llm,
             use_cloud: !opts.no_cloud,
             echo: opts.echo,
+            resume: opts.resume,
         },
         Box::new(mic),
         Some(live),
@@ -502,7 +571,7 @@ fn resolve_language(
 
 fn run_session(
     cfg: &Config,
-    spec: SessionSpec,
+    mut spec: SessionSpec,
     source: Box<dyn AudioSource>,
     live: Option<Arc<LiveState>>,
 ) -> Result<ProcessOutcome> {
@@ -513,6 +582,23 @@ fn run_session(
     let session_id = db_path
         .file_stem()
         .map_or("session".into(), |s| s.to_string_lossy().into_owned());
+    // Resuming: continue the stored session — its title, language and priming win
+    // unless given explicitly, and new audio continues the existing transcript timeline.
+    let (resumed, time_offset) = if spec.resume {
+        let store = Store::open(&db_path)?;
+        let meta = store.session()?;
+        spec.title = meta.title;
+        if spec.language.is_none() {
+            spec.language = meta.language.clone();
+        }
+        if spec.prime.is_none() {
+            spec.prime = serde_json::from_value(meta.event_meta).ok();
+        }
+        let end = store.transcript_end()?;
+        (Some(store), end)
+    } else {
+        (None, 0.0)
+    };
     let analyzer = Arc::new(Analyzer::new(
         cfg,
         spec.use_llm,
@@ -523,27 +609,30 @@ fn run_session(
         .llm
         .as_ref()
         .map(|c| c.served_model().unwrap_or_else(|| cfg.llm.model.clone()));
-    let store = Store::create(
-        &db_path,
-        &SessionMeta {
-            id: session_id.clone(),
-            title: spec.title.clone(),
-            source_mode: spec.source_mode.into(),
-            source_path: spec.source_path.clone(),
-            started_at: chrono::Local::now().to_rfc3339(),
-            duration_secs: spec.total_secs,
-            language: None,
-            asr_model: None,
-            diar_model: Some(model_label(&cfg.models.diar_onnx)),
-            llm_model,
-            event_meta: spec
-                .prime
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?
-                .unwrap_or_default(),
-        },
-    )?;
+    let store = match resumed {
+        Some(s) => s,
+        None => Store::create(
+            &db_path,
+            &SessionMeta {
+                id: session_id.clone(),
+                title: spec.title.clone(),
+                source_mode: spec.source_mode.into(),
+                source_path: spec.source_path.clone(),
+                started_at: chrono::Local::now().to_rfc3339(),
+                duration_secs: spec.total_secs,
+                language: None,
+                asr_model: None,
+                diar_model: Some(model_label(&cfg.models.diar_onnx)),
+                llm_model,
+                event_meta: spec
+                    .prime
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()?
+                    .unwrap_or_default(),
+            },
+        )?,
+    };
     tracing::info!("session {session_id} → {}", db_path.display());
     if let Some(l) = &live {
         l.update(|s| {
@@ -557,6 +646,12 @@ fn run_session(
         });
     }
 
+    if time_offset > 0.0 {
+        tracing::info!(
+            "resuming at {} (new audio continues the transcript)",
+            fmt_ts(time_offset)
+        );
+    }
     let (language, mut source) = resolve_language(cfg, &spec, source)?;
     tracing::info!("loading ASR + diarization models ({language})…");
     let mut engine = asr::load_engine(cfg, &language)?;
@@ -623,6 +718,10 @@ fn run_session(
     for msg in seg_rx {
         match msg {
             AsrMsg::Segment(mut seg) => {
+                // A resumed session continues the stored transcript timeline: the ASR
+                // engine's own word times restart at 0, so shift them past its end.
+                seg.t_start += time_offset;
+                seg.t_end += time_offset;
                 if let Some(b) = bias.as_mut() {
                     b.apply(&mut seg);
                 }
@@ -645,6 +744,7 @@ fn run_session(
                 }
             }
             AsrMsg::Progress(pos) => {
+                let pos = pos + time_offset;
                 audio_secs = pos;
                 if let Some(l) = &live {
                     l.update(|s| s.position = pos);

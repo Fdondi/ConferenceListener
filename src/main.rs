@@ -93,6 +93,9 @@ enum Cmd {
         yes: bool,
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Resume an interrupted session: its id (printed at Ctrl-C) or database path.
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Web UI only: prepare sessions, start live capture from the browser, browse results.
     Serve,
@@ -369,6 +372,7 @@ fn main() -> Result<()> {
             no_ui,
             yes,
             db,
+            resume,
         } => {
             let prime = prime.as_deref().map(Prime::load).transpose()?;
             if let Some(p) = &prime {
@@ -377,11 +381,24 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
             }
+            if db.is_some() && resume.is_some() {
+                bail!("--db and --resume are mutually exclusive");
+            }
+            let db = match resume.as_deref() {
+                Some(r) => Some(resolve_session_db(&cfg, r)?),
+                None => db,
+            };
             let live = Arc::new(LiveState::default());
-            let stop = live.stop.clone();
-            ctrlc::set_handler(move || {
-                eprintln!("\nstopping… (finishing transcription and extraction)");
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            ctrlc::set_handler({
+                let live = live.clone();
+                move || {
+                    eprintln!("\nstopping… (finishing transcription and extraction)");
+                    let snap = live.snapshot();
+                    if let Some(id) = snap.session_id {
+                        print_resume(&id);
+                    }
+                    live.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             })?;
             let opts = LiveOptions {
                 title,
@@ -392,6 +409,7 @@ fn main() -> Result<()> {
                 no_cloud,
                 keep_audio,
                 echo: no_ui,
+                resume: resume.is_some(),
             };
             if no_ui {
                 live.running
@@ -424,6 +442,10 @@ fn main() -> Result<()> {
             ctrlc::set_handler(move || {
                 if running.running.load(std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("\nstopping the live session… (Ctrl-C again to quit)");
+                    let snap = running.snapshot();
+                    if let Some(id) = snap.session_id {
+                        print_resume(&id);
+                    }
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     std::process::exit(0);
@@ -717,6 +739,26 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--resume` takes a session id (the database file stem, printed at Ctrl-C) or a
+/// database path.
+fn resolve_session_db(cfg: &Config, id: &str) -> Result<PathBuf> {
+    let direct = PathBuf::from(id);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let by_id = cfg.storage.sessions_dir.join(format!("{id}.sqlite"));
+    if by_id.is_file() {
+        return Ok(by_id);
+    }
+    bail!("no session database for {id:?} (also tried {})", by_id.display());
+}
+
+/// On a Ctrl-C quit: the session id and the command that resumes the lecture.
+fn print_resume(id: &str) {
+    eprintln!("session   {id}");
+    eprintln!("resume    tl live --resume {id}");
 }
 
 fn print_outcome(out: &pipeline::ProcessOutcome) {

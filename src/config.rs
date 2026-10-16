@@ -139,18 +139,27 @@ impl Default for WindowConfig {
     }
 }
 
-/// Curated digests: every `secs` of audio the LLM folds the new transcript into the
-/// running summary and emits at most a couple of notable quotes, claims and questions.
+/// Curated digests: every `secs` of audio the LLM updates the running summary — usually
+/// by appending a few sentences plus exact edits, a full rewrite only on compaction — and
+/// emits at most a couple of notable quotes, claims and questions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DigestConfig {
     /// Seconds of transcript per digest.
     pub secs: f64,
+    /// Past transcript kept in the digest prompt, in ~tokens (4 characters each). Once
+    /// the next stretch would exceed it the digest compacts: full summary rewrite and
+    /// the transcript prefix restarts. Leave room for it in llama-server's per-slot
+    /// context (about 2500 more tokens: system prompt, summary, new stretch, output).
+    pub compact_tokens: usize,
 }
 
 impl Default for DigestConfig {
     fn default() -> Self {
-        Self { secs: 600.0 }
+        Self {
+            secs: 600.0,
+            compact_tokens: 3600,
+        }
     }
 }
 

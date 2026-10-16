@@ -258,6 +258,16 @@ impl Store {
         )?)
     }
 
+    /// Where the transcript ends so far (0.0 in an empty session); a resumed session
+    /// shifts its new audio past this point.
+    pub fn transcript_end(&self) -> Result<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(t_end), 0.0) FROM segment WHERE session_id = ?1",
+            [&self.session_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_duration(&self, secs: f64) -> Result<()> {
         self.conn.execute(
             "UPDATE session SET duration_secs = ?1 WHERE id = ?2",

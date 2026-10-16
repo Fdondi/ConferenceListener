@@ -110,9 +110,15 @@ fn intro_proposals(segments: &[SegmentRow], intros: &[SpeakerIntro]) -> Vec<Spea
 /// Build the items of one digest: at most two claims, questions and quotes, validated
 /// against the digest range's real segments. `anchor` is the window row the items are
 /// stored under (the first window of the span); `segments` must cover the whole span.
-pub fn build_digest(anchor: &WindowRow, segments: &[SegmentRow], ex: &Digest) -> WindowItems {
+/// `summary` is the materialized summary after this digest's update was applied.
+pub fn build_digest(
+    anchor: &WindowRow,
+    segments: &[SegmentRow],
+    summary: &str,
+    ex: &Digest,
+) -> WindowItems {
     let mut out = WindowItems {
-        summary: ex.summary.trim().to_string(),
+        summary: summary.trim().to_string(),
         ..Default::default()
     };
     for (kind, list) in [("claim", &ex.claims), ("question", &ex.questions)] {
@@ -332,7 +338,7 @@ mod tests {
             "speaker_intros":[]}"#,
         )
         .unwrap();
-        let w = build_digest(&window(), &segments(), &d);
+        let w = build_digest(&window(), &segments(), &d.summary, &d);
         assert_eq!(w.summary, "Results and hiring.");
         let kinds: Vec<&str> = w.items.iter().map(|i| i.kind.as_str()).collect();
         assert_eq!(kinds, vec!["claim", "question", "quote"]);

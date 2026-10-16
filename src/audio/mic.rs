@@ -71,7 +71,16 @@ impl MicSource {
         let backend = resolve_backend(&cfg.backend)?;
         let cmd = backend_command(&backend, cfg.device.as_deref())?;
         let mut pcm = PcmProcess::spawn(cmd, &format!("{backend} capture"))?;
-        let mut wav = keep_audio.map(WavWriter::create).transpose()?;
+        let mut wav = keep_audio
+            .map(|p| {
+                if p.exists() {
+                    // A resumed session keeps its audio in the same file.
+                    WavWriter::append(p)
+                } else {
+                    WavWriter::create(p)
+                }
+            })
+            .transpose()?;
         let stats = Arc::new(MicStats::default());
         let (tx, rx) = unbounded();
         let st = stats.clone();

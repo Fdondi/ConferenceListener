@@ -25,9 +25,14 @@ max_secs = 120.0     # and always closes before this long
 pause_secs = 1.5
 
 [digest]
-secs = 600.0         # every ~10 minutes the LLM folds the new transcript into the
-                     # curated summary and may emit up to 2 quotes, 2 claims and
+secs = 600.0         # every ~10 minutes the LLM updates the curated summary — usually by
+                     # appending a few sentences (plus exact edits); a full rewrite only on
+                     # compaction — and may emit up to 2 quotes, 2 claims and
                      # 2 questions (0 of each is fine and expected)
+compact_tokens = 3600  # past transcript kept in the digest prompt, ~tokens (4 chars per
+                       # token); when the next stretch would exceed it: full rewrite and
+                       # the transcript prefix restarts. Leave ~2500 tokens of the
+                       # llama-server slot free for the rest of the prompt
 
 [llm]
 url = "http://127.0.0.1:8080"                 # llama-server
