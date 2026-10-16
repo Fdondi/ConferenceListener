@@ -49,6 +49,18 @@ pub struct WindowRow {
     pub status: String,
 }
 
+/// One capture run: the original live session or one `tl live --resume` of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingRow {
+    pub id: i64,
+    /// Wall-clock times (RFC 3339); `ended_at` is None while the run is open.
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// Where the run's audio lands on the transcript timeline.
+    pub t_start: f64,
+    pub t_end: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerRow {
     pub slot: usize,
@@ -299,6 +311,44 @@ impl Store {
             params![meta_json(meta), self.session_id],
         )?;
         Ok(())
+    }
+
+    // ---- recordings (capture runs) ----------------------------------------------------
+
+    /// Start a capture run: `t_start` is where its audio lands on the transcript
+    /// timeline (0.0 for a new session, the transcript end when resuming).
+    pub fn start_recording(&self, t_start: f64, started_at: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO recording (session_id, started_at, t_start) VALUES (?1, ?2, ?3)",
+            params![self.session_id, started_at, t_start],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Close a capture run: wall clock and transcript time when it ended.
+    pub fn finish_recording(&self, id: i64, ended_at: &str, t_end: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE recording SET ended_at = ?1, t_end = ?2 WHERE id = ?3",
+            params![ended_at, t_end, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn recordings(&self) -> Result<Vec<RecordingRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, started_at, ended_at, t_start, t_end FROM recording
+             WHERE session_id = ?1 ORDER BY t_start",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(RecordingRow {
+                id: r.get(0)?,
+                started_at: r.get(1)?,
+                ended_at: r.get(2)?,
+                t_start: r.get(3)?,
+                t_end: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- segments -------------------------------------------------------------------
@@ -994,6 +1044,27 @@ pub(crate) mod tests {
             relevance,
             escalated: false,
         }
+    }
+
+    #[test]
+    fn recordings_track_capture_runs() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        let r1 = s
+            .start_recording(0.0, "2026-10-16T14:00:00+02:00")
+            .unwrap();
+        s.insert_segment(&seg(0, 0.0, 4.0, "Part one.")).unwrap();
+        s.finish_recording(r1, "2026-10-16T14:30:00+02:00", 1800.0)
+            .unwrap();
+        let r2 = s
+            .start_recording(1800.0, "2026-10-16T15:10:00+02:00")
+            .unwrap();
+        assert_eq!(r2, r1 + 1);
+        let rs = s.recordings().unwrap();
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].t_start, 0.0);
+        assert_eq!(rs[0].ended_at.as_deref(), Some("2026-10-16T14:30:00+02:00"));
+        assert_eq!(rs[1].t_start, 1800.0);
+        assert!(rs[1].ended_at.is_none(), "the resumed run is still open");
     }
 
     #[test]

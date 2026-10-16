@@ -235,6 +235,8 @@ ol.plain li { margin: 4px 0; }
     <button class="btn primary" id="dQuestion">Prep my question</button>
     <input type="text" id="dNote" placeholder="Note for this moment (optional)">
     <button class="btn" id="dMark">Mark this moment</button>
+    <button class="btn" id="dPause">Pause</button>
+    <button class="btn live" id="dStop">Stop recording</button>
     <span class="muted small" id="dInfo"></span>
   </div>
   <div class="cols wide-left">
@@ -255,6 +257,7 @@ ol.plain li { margin: 4px 0; }
   <div class="toolbar">
     <a class="btn" id="exportMd" href="#">Export Markdown</a>
     <button class="btn primary" id="aFinalize">Finalize</button>
+    <span class="error" id="aWait"></span>
     <span class="error" id="aErr"></span>
   </div>
   <div class="panel" id="finalPanel"></div>
@@ -329,12 +332,15 @@ async function pollStatus() {
     const lv = st.live;
     $("onair").classList.toggle("on", lv.running);
     $("lStop").disabled = !lv.running;
+    $("dStop").disabled = !lv.running;
     $("noProfile").hidden = !!st.profile;
     $("lStart").disabled = lv.running;
     $("onairText").textContent = lv.running ? `Live ${ts(lv.position)}` + (lv.lag_secs > 3 ? ` · ${lv.lag_secs.toFixed(0)} s behind` : "") : "";
     $("level").style.width = Math.min(100, (lv.level || 0) * 600) + "%";
     if (lv.running && lv.session_id && S.id !== lv.session_id) { await loadSessions(lv.session_id); }
     if (lv.error) $("lErr").textContent = "Stopped: " + lv.error;
+    updateWaitNote();
+    updatePauseBtn();
   } catch (e) { /* server restarting */ }
 }
 
@@ -564,6 +570,7 @@ function renderAfter(force) {
       : "Nothing to finalize: no digest ran in this session (was the local LLM server up?)."}</p>
     ${d.summary ? `<h3>Curated summary so far</h3><p>${esc(d.summary)}</p>` : ""}`;
   $("aNotes").value = d.notes || "";
+  updateFinalizeBtn();
   const ranked = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
     .sort((a, b) => b.rel.for_me - a.rel.for_me);
   const forme = dedupeQuotes(ranked).slice(0, 15);
@@ -592,12 +599,49 @@ function jumpTo(segId) {
   document.querySelectorAll(".seg.hl").forEach((x) => x.classList.remove("hl"));
   el.classList.add("hl"); el.scrollIntoView({ block: "center" });
 }
+// After Stop: the pipeline drains in the background — audio that is captured but not
+// yet transcribed (then not yet digested) is still missing from the report.
+function updateWaitNote() {
+  const el = $("aWait");
+  const lv = S.status && S.status.live;
+  if (!S.id || !lv || !lv.running || lv.session_id !== S.id || !lv.stopping) { el.textContent = ""; return; }
+  const end = S.data && S.data.segments.length ? S.data.segments[S.data.segments.length - 1].t1 : 0;
+  const missing = Math.max(0, (lv.position || 0) - end);
+  el.textContent = missing > 1 ? `(finishing up, last ${ts(missing)} still missing)` : "(finishing up…)";
+}
+// Pause ends listening (the mic stops at once) but keeps this page open — power saving,
+// and nothing is eavesdropped during the break. Paused, the button resumes the same
+// session where the transcript left off.
+function updatePauseBtn() {
+  const b = $("dPause");
+  const lv = S.status && S.status.live;
+  const mic = S.data && S.data.meta && S.data.meta.source_mode === "mic";
+  b.hidden = !mic;
+  if (!mic) return;
+  if (lv && lv.running) {
+    b.textContent = "Pause";
+    b.disabled = lv.session_id !== S.id || !!lv.stopping;
+  } else {
+    b.textContent = "Resume";
+    b.disabled = false;
+  }
+}
+// Warn before reconciling with nothing typed: the notes are the attendee's only
+// contribution to the final report.
+function updateFinalizeBtn() {
+  const b = $("aFinalize");
+  const empty = !$("aNotes").value.trim();
+  b.textContent = empty ? "Finalize without your notes" : "Finalize";
+  b.classList.toggle("live", empty);
+}
+$("aNotes").addEventListener("input", updateFinalizeBtn);
 $("aFinalize").onclick = async () => {
   const b = $("aFinalize"); b.disabled = true; $("aErr").textContent = "";
-  b.textContent = "Reconciling…";
-  try { await api("/api/finalize", { id: S.id, notes: $("aNotes").value }); await refresh(); renderAfter(); }
+  const live = S.status?.live?.running && S.status?.live?.session_id === S.id;
+  b.textContent = live ? "Stopping…" : "Reconciling…";
+  try { await api("/api/finalize", { id: S.id, notes: $("aNotes").value }); await pollStatus(); await refresh(); renderAfter(); }
   catch (e) { $("aErr").textContent = e.message; }
-  b.disabled = false; b.textContent = "Finalize";
+  b.disabled = false; updateFinalizeBtn();
 };
 $("aNotes").addEventListener("blur", () => api("/api/notes", { id: S.id, notes: $("aNotes").value }).catch(() => {}));
 
@@ -673,6 +717,21 @@ $("lStart").onclick = async () => {
   } catch (e) { $("lErr").textContent = e.message; }
 };
 $("lStop").onclick = async () => { await api("/api/live/stop", {}); };
+$("dStop").onclick = async () => { await api("/api/live/stop", {}); showTab("after"); };
+$("dPause").onclick = async () => {
+  const b = $("dPause");
+  b.disabled = true;
+  try {
+    const lv = S.status && S.status.live;
+    if (lv && lv.running) {
+      await api("/api/live/stop", {});              // pause: mic off, stay on this page
+    } else {
+      await api("/api/live/resume", { id: S.id });  // continue the same session
+    }
+    await pollStatus();
+  } catch (e) { $("dInfo").textContent = e.message; }
+  b.disabled = false;
+};
 
 // ---- profile ----------------------------------------------------------------------
 const KINDS = [["interest", "Interest"], ["capability", "Can offer"], ["goal", "Goal"], ["problem", "Open problem"]];

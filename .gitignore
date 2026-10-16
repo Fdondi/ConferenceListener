@@ -3,3 +3,4 @@
 /tools
 /data
 config.toml
+.env

@@ -93,12 +93,16 @@ enum Cmd {
         yes: bool,
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Resume an interrupted session: its id (printed at Ctrl-C) or database path.
-        #[arg(long)]
+        /// Resume an interrupted session: its id (printed at Ctrl-C), a database
+        /// path, or no argument to continue the last lecture.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
         resume: Option<String>,
     },
     /// Web UI only: prepare sessions, start live capture from the browser, browse results.
     Serve,
+    /// List the sessions in <sessions_dir>: ids, when, how long — and which ones
+    /// `tl live --resume` can continue.
+    Sessions,
     /// Run LLM extraction on windows that are pending or failed, then rewrite the report.
     Extract { db: PathBuf },
     /// Finalize a session: paste your manual notes and reconcile them with the
@@ -314,6 +318,10 @@ enum EvalCmd {
 }
 
 fn main() -> Result<()> {
+    // Load ./.env (if present) before anything reads the environment
+    // (RUST_LOG, ANTHROPIC_API_KEY, …). Never overrides existing vars.
+    let _ = dotenvy::dotenv();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ort=warn")),
@@ -385,6 +393,7 @@ fn main() -> Result<()> {
                 bail!("--db and --resume are mutually exclusive");
             }
             let db = match resume.as_deref() {
+                Some("") => Some(latest_session_db(&cfg)?),
                 Some(r) => Some(resolve_session_db(&cfg, r)?),
                 None => db,
             };
@@ -392,12 +401,19 @@ fn main() -> Result<()> {
             ctrlc::set_handler({
                 let live = live.clone();
                 move || {
-                    eprintln!("\nstopping… (finishing transcription and extraction)");
-                    let snap = live.snapshot();
-                    if let Some(id) = snap.session_id {
-                        print_resume(&id);
+                    // With a session running, Ctrl-C stops it (the pipeline drains and
+                    // saves). Once it has ended, Ctrl-C quits — the server stays up
+                    // after Stop so the UI's finalize pass can still reach it.
+                    if live.running.load(std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("\nstopping… (finishing transcription and extraction)");
+                        let snap = live.snapshot();
+                        if let Some(id) = snap.session_id {
+                            print_resume(&id);
+                        }
+                        live.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        std::process::exit(0);
                     }
-                    live.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             })?;
             let opts = LiveOptions {
@@ -433,6 +449,13 @@ fn main() -> Result<()> {
                         Path::new(&db).with_extension("md").display()
                     );
                 }
+                // The session is saved but the process must not exit yet: the web
+                // UI's After tab finalizes it over this still-running server. Ctrl-C
+                // (no session running) quits, and the UI can start another session.
+                println!("web UI still up: {url}   (Ctrl-C to quit)");
+                loop {
+                    std::thread::park();
+                }
             }
         }
         Cmd::Serve => {
@@ -457,6 +480,43 @@ fn main() -> Result<()> {
             loop {
                 std::thread::park();
             }
+        }
+        Cmd::Sessions => {
+            let sessions = scan_sessions(&cfg)?;
+            if sessions.is_empty() {
+                println!("no sessions in {}", cfg.storage.sessions_dir.display());
+                return Ok(());
+            }
+            let last = sessions
+                .iter()
+                .find(|s| s.mode == "mic")
+                .map(|s| s.id.clone());
+            for s in &sessions {
+                let started = s.started_at.get(..16).map_or_else(
+                    || s.started_at.clone(),
+                    |x| x.replace('T', " "),
+                );
+                let duration = s
+                    .duration
+                    .map(fmt_ts)
+                    .unwrap_or_else(|| "—".into());
+                println!(
+                    "{:<40}  {}  {:>8}  {:>4} segs  {:<4}  {}",
+                    s.id,
+                    started,
+                    duration,
+                    s.segments,
+                    s.mode,
+                    if last.as_deref() == Some(s.id.as_str()) {
+                        "← tl live --resume"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            println!(
+                "\nresume    tl live --resume <id>   (no id: the live session marked above)"
+            );
         }
         Cmd::Extract { db } => {
             let mut store = Store::open(&db)?;
@@ -753,6 +813,62 @@ fn resolve_session_db(cfg: &Config, id: &str) -> Result<PathBuf> {
         return Ok(by_id);
     }
     bail!("no session database for {id:?} (also tried {})", by_id.display());
+}
+
+struct SessionSummary {
+    id: String,
+    path: PathBuf,
+    started_at: String,
+    duration: Option<f64>,
+    mode: String,
+    segments: usize,
+}
+
+/// Every session in <sessions_dir>, newest first.
+fn scan_sessions(cfg: &Config) -> Result<Vec<SessionSummary>> {
+    let mut out = Vec::new();
+    let entries = std::fs::read_dir(&cfg.storage.sessions_dir)
+        .with_context(|| format!("reading {}", cfg.storage.sessions_dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sqlite") {
+            continue;
+        }
+        let Ok(store) = Store::open(&path) else {
+            continue; // not a session database (e.g. the profile corpus)
+        };
+        let Ok(meta) = store.session() else {
+            continue;
+        };
+        let (segments, _, _) = store.counts().unwrap_or((0, 0, 0));
+        out.push(SessionSummary {
+            id: path
+                .file_stem()
+                .map_or_else(|| meta.id.clone(), |s| s.to_string_lossy().into_owned()),
+            path,
+            started_at: meta.started_at,
+            duration: meta.duration_secs,
+            mode: meta.source_mode,
+            segments,
+        });
+    }
+    // RFC 3339 sorts lexically within one timezone offset; ids break ties.
+    out.sort_by(|a, b| (b.started_at.as_str(), b.id.as_str()).cmp(&(a.started_at.as_str(), a.id.as_str())));
+    Ok(out)
+}
+
+/// The most recent live (mic) session — what a bare `tl live --resume` continues.
+fn latest_session_db(cfg: &Config) -> Result<PathBuf> {
+    scan_sessions(cfg)?
+        .into_iter()
+        .find(|s| s.mode == "mic")
+        .map(|s| s.path)
+        .with_context(|| {
+            format!(
+                "no live session to resume in {}",
+                cfg.storage.sessions_dir.display()
+            )
+        })
 }
 
 /// On a Ctrl-C quit: the session id and the command that resumes the lecture.

@@ -319,10 +319,18 @@ fn route(
             Ok(json!({"ok": true}))
         }
         // The final pass: reconcile the curated summary and the manual notes. `notes`
-        // (optional) replaces the stored notes first.
+        // (optional) replaces the stored notes first. Finalizing the session that is
+        // still live ends the lecture: the mic stops capturing immediately, but the
+        // summary is not held back — the pipeline drains and digests the tail in the
+        // background (the store is WAL, so the concurrent writes are safe) and its
+        // end-of-session report render includes the final report stored here.
         (Method::Post, "/api/finalize") => {
             let id = s(body, "id")?;
             let notes = body["notes"].as_str().map(str::to_string);
+            let snap = app.live.snapshot();
+            if snap.running && snap.session_id.as_deref() == Some(id) {
+                app.live.request_stop();
+            }
             let path = app.session_path(id)?;
             crate::finalize::finalize(&app.cfg, &path, notes.as_deref(), true)
         }
@@ -457,6 +465,34 @@ fn route(
         }
         (Method::Post, "/api/live/stop") => {
             app.live.request_stop();
+            Ok(json!({"ok": true}))
+        }
+        // Pause's other side: continue listening into an existing (paused or ended)
+        // live session. Title, language and priming come from the session itself.
+        (Method::Post, "/api/live/resume") => {
+            let id = s(body, "id")?;
+            if app.live.running.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("a live session is already running");
+            }
+            let path = app.session_path(&id)?;
+            let meta = app.store(&id)?.session()?;
+            if meta.source_mode != "mic" {
+                bail!("only live sessions can be resumed");
+            }
+            // Keep retaining the audio when the session kept it so far.
+            let keep_audio = meta
+                .source_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".wav"));
+            start_live(
+                app,
+                LiveOptions {
+                    db: Some(path),
+                    resume: true,
+                    keep_audio,
+                    ..Default::default()
+                },
+            )?;
             Ok(json!({"ok": true}))
         }
         (Method::Get, "/api/profile") => {

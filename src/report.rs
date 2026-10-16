@@ -9,7 +9,7 @@ use std::fmt::Write;
 use anyhow::Result;
 
 use crate::fmt_ts;
-use crate::store::{ItemRow, SegmentRow, SpeakerRow, Store};
+use crate::store::{ItemRow, RecordingRow, SegmentRow, SpeakerRow, Store};
 
 const FOR_ME_ITEMS: usize = 12;
 /// Items below this relevance are left out of "For me".
@@ -22,6 +22,7 @@ pub fn render(store: &Store) -> Result<String> {
     let windows = store.windows()?;
     let items = store.items()?;
     let digests = store.digests()?;
+    let recordings = store.recordings()?;
     let final_report = store.final_report()?;
     let by_id: HashMap<i64, &SegmentRow> = segments.iter().map(|s| (s.id, s)).collect();
     let by_item: HashMap<i64, &ItemRow> = items.iter().map(|i| (i.id, i)).collect();
@@ -50,6 +51,15 @@ pub fn render(store: &Store) -> Result<String> {
     writeln!(md, "- **Processed:** {}", meta.started_at)?;
     if let Some(d) = meta.duration_secs {
         writeln!(md, "- **Duration:** {}", fmt_ts(d))?;
+    }
+    // A session resumed with `tl live --resume` is one lecture in several capture runs.
+    if recordings.len() > 1 {
+        let parts = recordings
+            .iter()
+            .map(|r| recording_span(r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(md, "- **Recorded:** {} runs ({parts})", recordings.len())?;
     }
     let models = [
         ("ASR", &meta.asr_model),
@@ -412,14 +422,49 @@ pub fn render(store: &Store) -> Result<String> {
         writeln!(md, "{}\n", notes.trim())?;
     }
 
-    // Transcript: consecutive segments of one speaker form a paragraph.
+    // Transcript: consecutive segments of one speaker form a paragraph. In a resumed
+    // session each capture run is its own section, headed by the wall-clock times it
+    // was recorded and the transcript range it covers.
     writeln!(md, "## Transcript\n")?;
+    // The capture run a segment belongs to: the last one whose audio starts at or
+    // before it (runs are ordered by t_start and their audio does not overlap).
+    let sections = recordings.len() > 1;
+    let run_of = |t: f64| -> Option<usize> {
+        if !sections {
+            return None;
+        }
+        recordings
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r.t_start <= t)
+            .map(|(ri, _)| ri)
+    };
+    let mut section: Option<usize> = None;
     let mut i = 0;
     while i < segments.len() {
         let slot = segments[i].slot;
         let start = segments[i].t_start;
+        let run = run_of(start);
+        if run != section {
+            // Emit a section for every run the transcript enters — including runs
+            // that captured nothing transcribable: the gap is part of the story.
+            let upto = run.expect("a sectioned transcript assigns every segment a run");
+            for ri in section.map_or(0, |s| s + 1)..=upto {
+                let r = &recordings[ri];
+                writeln!(
+                    md,
+                    "### Recorded {} · transcript {}–{}\n",
+                    recording_span(r),
+                    fmt_ts(r.t_start),
+                    r.t_end.map_or_else(|| "…".into(), fmt_ts)
+                )?;
+            }
+            section = run;
+        }
         let mut text = Vec::new();
-        while i < segments.len() && segments[i].slot == slot {
+        while i < segments.len() && segments[i].slot == slot && run_of(segments[i].t_start) == section
+        {
             let s = &segments[i];
             text.push(if s.overlap {
                 format!("{} ⟨overlap⟩", s.text)
@@ -437,6 +482,30 @@ pub fn render(store: &Store) -> Result<String> {
         )?;
     }
     Ok(md)
+}
+
+/// RFC 3339 → "YYYY-MM-DD HH:MM:SS" in the offset it was recorded in (the raw string
+/// if it does not parse).
+fn wall_clock(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| rfc3339.to_string())
+}
+
+/// Wall-clock span of one capture run ("…" when it never finished). When both ends
+/// fall on the same day the end shows only the time: "… 14:00:00 – 14:30:00".
+fn recording_span(r: &RecordingRow) -> String {
+    let start = wall_clock(&r.started_at);
+    let end = r
+        .ended_at
+        .as_deref()
+        .map(wall_clock)
+        .unwrap_or_else(|| "…".into());
+    if start.len() == 19 && end.len() == 19 && start[..10] == end[..10] {
+        format!("{start} – {}", &end[11..])
+    } else {
+        format!("{start} – {end}")
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -483,6 +552,47 @@ mod tests {
         assert!(md.contains("**[00:02] Ada (S1):** We halved inference latency. Come talk to me."));
         assert!(!md.contains("## For me"), "no relevance scores yet");
         assert!(!md.contains("## Top items"), "spam sections are gone");
+    }
+
+    #[test]
+    fn transcript_is_split_into_recording_sections() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        // First capture run: 00:00–00:04 of the transcript.
+        let r1 = s.start_recording(0.0, "2026-10-16T14:00:00+02:00").unwrap();
+        s.insert_segment(&seg(0, 0.0, 4.0, "First part.")).unwrap();
+        s.finish_recording(r1, "2026-10-16T14:30:00+02:00", 240.0)
+            .unwrap();
+        // Resumed run that captured nothing transcribable: still its own section.
+        let r2 = s.start_recording(240.0, "2026-10-16T15:10:00+02:00").unwrap();
+        s.finish_recording(r2, "2026-10-16T15:12:00+02:00", 260.0)
+            .unwrap();
+        // A later resume: its audio lands at 00:04:20.
+        let r3 = s.start_recording(260.0, "2026-10-16T16:01:00+02:00").unwrap();
+        s.insert_segment(&seg(0, 270.0, 275.0, "Second part.")).unwrap();
+        s.finish_recording(r3, "2026-10-16T16:40:00+02:00", 320.0)
+            .unwrap();
+
+        let md = render(&s).unwrap();
+        assert!(md.contains("- **Recorded:** 3 runs (2026-10-16 14:00:00 – 14:30:00, 2026-10-16 15:10:00 – 15:12:00, 2026-10-16 16:01:00 – 16:40:00)"));
+        assert!(md.contains(
+            "### Recorded 2026-10-16 14:00:00 – 14:30:00 · transcript 00:00–04:00\n\n**[00:00] S0:** First part."
+        ));
+        assert!(md.contains(
+            "### Recorded 2026-10-16 15:10:00 – 15:12:00 · transcript 04:00–04:20\n\n### Recorded 2026-10-16 16:01:00 – 16:40:00 · transcript 04:20–05:20\n\n**[04:30] S0:** Second part."
+        ));
+    }
+
+    #[test]
+    fn single_recording_is_not_split() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        let r1 = s.start_recording(0.0, "2026-10-16T14:00:00+02:00").unwrap();
+        s.insert_segment(&seg(0, 0.0, 4.0, "Only part.")).unwrap();
+        s.finish_recording(r1, "2026-10-16T14:30:00+02:00", 240.0)
+            .unwrap();
+        let md = render(&s).unwrap();
+        assert!(!md.contains("### Recorded"), "one run is just the transcript");
+        assert!(!md.contains("**Recorded:**"));
+        assert!(md.contains("**[00:00] S0:** Only part."));
     }
 
     #[test]

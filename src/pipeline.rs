@@ -36,7 +36,7 @@ use crate::prime::Prime;
 use crate::profile::Profile;
 use crate::relevance::RelevanceCtx;
 use crate::report;
-use crate::store::{DigestRow, SegmentRow, SessionMeta, Store, WindowRow};
+use crate::store::{DigestRow, SegmentRow, SessionMeta, Store, WindowRow, now_rfc3339};
 use crate::text::slug;
 use crate::vocab::{VocabBias, VocabTally};
 use crate::window::{ClosedWindow, WindowBuilder, WindowSeg};
@@ -130,6 +130,9 @@ pub struct LiveState {
 #[derive(Default, Clone, serde::Serialize)]
 pub struct LiveSnapshot {
     pub running: bool,
+    /// Stop requested but the pipeline is still draining: audio captured but not
+    /// yet transcribed (then digested) is still on its way into the session.
+    pub stopping: bool,
     pub session_id: Option<String>,
     pub db_path: Option<String>,
     pub title: String,
@@ -153,6 +156,7 @@ impl LiveState {
         let inner = self.inner.lock().unwrap();
         let mut s = inner.snap.clone();
         s.running = self.running.load(Ordering::Relaxed);
+        s.stopping = self.stop.load(Ordering::Relaxed);
         if let Some(m) = &inner.mic {
             s.lag_secs = m.lag_secs();
             s.level = m.level();
@@ -587,6 +591,9 @@ fn run_session(
     let (resumed, time_offset) = if spec.resume {
         let store = Store::open(&db_path)?;
         let meta = store.session()?;
+        if meta.source_mode != "mic" {
+            anyhow::bail!("only live sessions can be resumed");
+        }
         spec.title = meta.title;
         if spec.language.is_none() {
             spec.language = meta.language.clone();
@@ -633,6 +640,9 @@ fn run_session(
             },
         )?,
     };
+    // One recording row per capture run: the wall-clock times it was recorded and the
+    // transcript range its audio covers (a resume starts at `time_offset`).
+    let recording_id = store.start_recording(time_offset, &now_rfc3339())?;
     tracing::info!("session {session_id} → {}", db_path.display());
     if let Some(l) = &live {
         l.update(|s| {
@@ -782,6 +792,7 @@ fn run_session(
         .join()
         .map_err(|_| anyhow!("ASR thread panicked"))?;
     let asr_wall_secs = started.elapsed().as_secs_f64();
+    store.finish_recording(recording_id, &now_rfc3339(), audio_secs)?;
     if let Some(w) = windows.flush() {
         emit_window(w)?;
         n_windows += 1;

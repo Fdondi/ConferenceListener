@@ -1,5 +1,5 @@
 -- One SQLite file per session. Timestamps are seconds from the start of the audio.
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 CREATE TABLE IF NOT EXISTS session (
     id              TEXT PRIMARY KEY,
@@ -13,6 +13,17 @@ CREATE TABLE IF NOT EXISTS session (
     asr_model       TEXT,
     diar_model      TEXT,
     llm_model       TEXT
+);
+
+-- One row per capture run: the original live session and each `tl live --resume` of it.
+-- t_start / t_end are where the run's audio lands on the session's transcript timeline.
+CREATE TABLE IF NOT EXISTS recording (
+    id          INTEGER PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    started_at  TEXT NOT NULL,          -- RFC 3339
+    ended_at    TEXT,                   -- NULL while (or if) the run never finished
+    t_start     REAL NOT NULL,
+    t_end       REAL
 );
 
 -- Diarizer slot -> name. source: 'priming' | 'self-intro' | 'moderator-intro' | 'manual'
