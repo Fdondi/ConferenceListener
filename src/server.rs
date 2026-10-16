@@ -124,8 +124,9 @@ fn handle(app: &App, mut req: Request) {
     let method = req.method().clone();
 
     if method == Method::Get && (path == "/" || path == "/index.html") {
+        let page = INDEX.replace("{{VERSION}}", crate::VERSION);
         let _ = req.respond(
-            Response::from_string(INDEX)
+            Response::from_string(page)
                 .with_header(header("Content-Type", "text/html; charset=utf-8"))
                 .with_header(header("Cache-Control", "no-store")),
         );
@@ -666,6 +667,10 @@ mod tests {
             .unwrap();
         assert_eq!(r.status().as_u16(), 400);
         let page = http.get(&url).send().unwrap().text().unwrap();
-        assert!(page.contains("<title>Talk Listener</title>"));
+        assert!(page.contains(&format!(
+            "<title>Talk Listener v{}</title>",
+            crate::VERSION
+        )));
+        assert!(page.contains(&format!("v{}", crate::VERSION)));
     }
 }

@@ -28,6 +28,9 @@ pub mod text;
 pub mod vocab;
 pub mod window;
 
+/// Crate version, from `Cargo.toml` (see `CHANGELOG.md` for the versioning convention).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// `mm:ss`, or `h:mm:ss` past one hour.
 pub fn fmt_ts(secs: f64) -> String {
     let t = secs.max(0.0).round() as u64;

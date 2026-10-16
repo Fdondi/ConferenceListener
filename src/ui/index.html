@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Talk Listener</title>
+<title>Talk Listener v{{VERSION}}</title>
 <style>
 :root {
   --bg: #e9edf2;          /* projector-screen grey */
@@ -39,6 +39,7 @@ a { color: var(--link); }
 header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 10px 20px;
   background: var(--surface); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
 header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+header h1 .ver { color: var(--muted); font-size: 13px; font-weight: 400; margin-left: 6px; }
 header select { max-width: 340px; }
 .status { display: flex; gap: 14px; margin-left: auto; color: var(--muted); font-size: 13px; align-items: center; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-right: 5px; }
@@ -140,7 +141,7 @@ ol.plain li { margin: 4px 0; }
 </head>
 <body>
 <header>
-  <h1>Talk Listener</h1>
+  <h1>Talk Listener <span class="ver">v{{VERSION}}</span></h1>
   <select id="sessionSel" aria-label="Session"></select>
   <span class="onair" id="onair"><span class="dot"></span><span id="onairText">Live</span>
     <span class="meter" title="Microphone level"><i id="level"></i></span></span>
