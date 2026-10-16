@@ -1,6 +1,7 @@
-//! Markdown session report: debrief (cloud), items that matter to me, speakers, notes,
-//! top items with verbatim evidence, per-window timeline, quotes, marks and the full
-//! speaker-attributed transcript.
+//! Markdown session report: the final reconciled report (or the curated summary while
+//! it is not finalized yet), moments worth remembering, items that matter to me,
+//! speakers, marks, the attendee's manual notes and the full speaker-attributed
+//! transcript.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -10,7 +11,6 @@ use anyhow::Result;
 use crate::fmt_ts;
 use crate::store::{ItemRow, SegmentRow, SpeakerRow, Store};
 
-const TOP_ITEMS: usize = 15;
 const FOR_ME_ITEMS: usize = 12;
 /// Items below this relevance are left out of "For me".
 const FOR_ME_MIN: f64 = 0.3;
@@ -21,7 +21,10 @@ pub fn render(store: &Store) -> Result<String> {
     let segments = store.segments()?;
     let windows = store.windows()?;
     let items = store.items()?;
+    let digests = store.digests()?;
+    let final_report = store.final_report()?;
     let by_id: HashMap<i64, &SegmentRow> = segments.iter().map(|s| (s.id, s)).collect();
+    let by_item: HashMap<i64, &ItemRow> = items.iter().map(|i| (i.id, i)).collect();
     let names: HashMap<usize, &SpeakerRow> = speakers.iter().map(|s| (s.slot, s)).collect();
     let label = |slot: usize| -> String {
         match names.get(&slot).and_then(|s| s.name.as_deref()) {
@@ -61,14 +64,19 @@ pub fn render(store: &Store) -> Result<String> {
     }
     let done = windows.iter().filter(|w| w.status == "done").count();
     let failed = windows.iter().filter(|w| w.status == "failed").count();
-    write!(md, "- **Extraction:** {done}/{} windows", windows.len())?;
+    write!(
+        md,
+        "- **Digests:** {} ({} windows covered",
+        digests.len(),
+        done
+    )?;
     if failed > 0 {
         write!(md, ", {failed} failed")?;
     }
     if done < windows.len() {
-        write!(md, " (run `tl extract` to complete)")?;
+        write!(md, "; run `tl extract` to complete")?;
     }
-    writeln!(md)?;
+    writeln!(md, ")")?;
     if let Some(lang) = &meta.language {
         writeln!(md, "- **Language:** {lang}")?;
     }
@@ -102,13 +110,88 @@ pub fn render(store: &Store) -> Result<String> {
         }
     }
 
-    // Debrief (cloud, end of session)
-    if let Some(d) = store.debrief()? {
+    // Final reconciled report (finalize pass), or the cloud debrief for older sessions.
+    if let Some(f) = &final_report {
+        writeln!(md, "## Final\n")?;
+        if let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty()) {
+            writeln!(md, "{s}\n")?;
+        }
+        if let Some(kps) = f["key_points"].as_array().filter(|a| !a.is_empty()) {
+            writeln!(md, "**Key points**\n")?;
+            for (i, kp) in kps.iter().enumerate() {
+                let refs: Vec<String> = kp["item_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_i64().and_then(|id| by_item.get(&id)))
+                    .map(|it| format!("[{}]", fmt_ts(it.spans.t0)))
+                    .collect();
+                writeln!(
+                    md,
+                    "{}. {}{}{}",
+                    i + 1,
+                    kp["text"].as_str().unwrap_or(""),
+                    if refs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", refs.join(" "))
+                    },
+                    if kp["source"].as_str() == Some("notes") {
+                        " _(from my notes)_"
+                    } else {
+                        ""
+                    }
+                )?;
+            }
+            writeln!(md)?;
+        }
+        let kept = |key: &str| -> Vec<&ItemRow> {
+            f[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_i64().and_then(|id| by_item.get(&id)).copied())
+                .collect()
+        };
+        let quotes = kept("keep_quotes");
+        if !quotes.is_empty() {
+            writeln!(md, "**Quotes**\n")?;
+            for q in quotes {
+                writeln!(md, "> {}", q.text)?;
+                writeln!(
+                    md,
+                    ">\n> — {}, [{}]\n",
+                    q.slot.map_or("?".into(), label),
+                    fmt_ts(q.spans.t0)
+                )?;
+            }
+        }
+        let questions = kept("keep_questions");
+        if !questions.is_empty() {
+            writeln!(md, "**Questions**\n")?;
+            for q in questions {
+                writeln!(
+                    md,
+                    "- {} → {} [{}]",
+                    q.text,
+                    q.slot.map_or("the panel".into(), label),
+                    fmt_ts(q.spans.t0)
+                )?;
+            }
+            writeln!(md)?;
+        }
+        if let Some(fs) = f["follow_ups"].as_array().filter(|a| !a.is_empty()) {
+            writeln!(md, "**Follow-ups**\n")?;
+            for fu in fs {
+                writeln!(md, "- [ ] {}", fu.as_str().unwrap_or(""))?;
+            }
+            writeln!(md)?;
+        }
+    } else if let Some(d) = store.debrief()? {
         writeln!(md, "## Debrief\n")?;
         if let Some(s) = d["summary"].as_str() {
             writeln!(md, "{s}\n")?;
         }
-        let by_item: HashMap<i64, &ItemRow> = items.iter().map(|i| (i.id, i)).collect();
         if let Some(ts) = d["takeaways"].as_array().filter(|a| !a.is_empty()) {
             writeln!(md, "**Takeaways**\n")?;
             for (i, t) in ts.iter().enumerate() {
@@ -152,10 +235,19 @@ pub fn render(store: &Store) -> Result<String> {
         }
     }
 
+    // The curated summary while the session is not finalized yet; the final report
+    // replaces it once it exists.
+    if final_report.is_none()
+        && let Some(d) = digests.last()
+    {
+        writeln!(md, "## Summary\n")?;
+        writeln!(md, "{}\n", d.summary)?;
+    }
+
     // For me (profile relevance, M2)
     let mut mine: Vec<&ItemRow> = items
         .iter()
-        .filter(|i| matches!(i.kind.as_str(), "claim" | "ask" | "quote"))
+        .filter(|i| matches!(i.kind.as_str(), "claim" | "ask" | "quote" | "question"))
         .filter(|i| i.for_me().is_some_and(|f| f >= FOR_ME_MIN))
         .collect();
     if !mine.is_empty() {
@@ -212,7 +304,7 @@ pub fn render(store: &Store) -> Result<String> {
     // Notes from the cloud during the session
     let notes: Vec<&ItemRow> = items
         .iter()
-        .filter(|i| matches!(i.kind.as_str(), "takeaway" | "hook" | "question"))
+        .filter(|i| matches!(i.kind.as_str(), "takeaway" | "hook"))
         .collect();
     if !notes.is_empty() {
         writeln!(md, "## Notes\n")?;
@@ -249,85 +341,39 @@ pub fn render(store: &Store) -> Result<String> {
     }
     writeln!(md)?;
 
-    // Top items
-    let mut ranked: Vec<&ItemRow> = items
+    // Moments: the quotes, claims and questions the digests kept, in order.
+    let mut moments: Vec<&ItemRow> = items
         .iter()
-        .filter(|i| matches!(i.kind.as_str(), "claim" | "ask"))
+        .filter(|i| matches!(i.kind.as_str(), "claim" | "ask" | "quote" | "question"))
         .collect();
-    ranked.sort_by(|a, b| b.importance().total_cmp(&a.importance()));
-    if !ranked.is_empty() {
-        writeln!(md, "## Top items\n")?;
-        for (i, it) in ranked.iter().take(TOP_ITEMS).enumerate() {
-            writeln!(
-                md,
-                "{}. **{}** {} — {} at [{}] · importance {:.2}",
-                i + 1,
-                capitalize(&it.kind),
-                it.text,
-                it.slot.map_or("?".into(), label),
-                fmt_ts(it.spans.t0),
-                it.importance()
-            )?;
-            writeln!(md, "   > {}", evidence(it))?;
-        }
-        writeln!(md)?;
-    }
-
-    // Timeline
-    if !windows.is_empty() {
-        writeln!(md, "## Timeline\n")?;
-        for w in &windows {
-            let summary = match (w.summary_line.as_deref(), w.status.as_str()) {
-                (Some(s), _) if !s.is_empty() => s.to_string(),
-                (_, "failed") => "_(extraction failed)_".into(),
-                (_, "done") => "—".into(),
-                _ => "_(not extracted yet)_".into(),
+    moments.sort_by(|a, b| a.spans.t0.total_cmp(&b.spans.t0));
+    if !moments.is_empty() {
+        writeln!(md, "## Moments\n")?;
+        for it in &moments {
+            let who = it.slot.map_or("?".into(), label);
+            let extra = match it.kind.as_str() {
+                "question" => format!(" → {who}"),
+                _ => {
+                    let mut e = format!(" · importance {:.1}", it.importance());
+                    if let Some(f) = it.for_me() {
+                        e.push_str(&format!(" · for me {f:.2}"));
+                    }
+                    e
+                }
             };
             writeln!(
                 md,
-                "### [{}–{}] {summary}\n",
-                fmt_ts(w.t_start),
-                fmt_ts(w.t_end)
+                "- *{}* [{}] {}{extra}",
+                it.kind,
+                fmt_ts(it.spans.t0),
+                it.text
             )?;
-            let mut wi: Vec<&ItemRow> = items
-                .iter()
-                .filter(|i| i.window_id == w.id && matches!(i.kind.as_str(), "claim" | "ask"))
-                .collect();
-            wi.sort_by(|a, b| a.spans.t0.total_cmp(&b.spans.t0));
-            for it in &wi {
-                writeln!(
-                    md,
-                    "- *{}* [{}] {}: {} ({:.1})",
-                    it.kind,
-                    fmt_ts(it.spans.t0),
-                    it.slot.map_or("?".into(), label),
-                    it.text,
-                    it.importance()
-                )?;
+            if let Some(why) = it.rel_str("why").filter(|w| !w.is_empty()) {
+                writeln!(md, "  - _{why}_")?;
             }
-            if !wi.is_empty() {
-                writeln!(md)?;
-            }
+            writeln!(md, "  > {}", evidence(it))?;
         }
-    }
-
-    // Quotes
-    let quotes: Vec<&ItemRow> = items.iter().filter(|i| i.kind == "quote").collect();
-    if !quotes.is_empty() {
-        writeln!(md, "## Quotes\n")?;
-        for q in quotes {
-            writeln!(md, "> {}", q.text)?;
-            write!(
-                md,
-                ">\n> — {}, [{}]",
-                q.slot.map_or("?".into(), label),
-                fmt_ts(q.spans.t0)
-            )?;
-            if let Some(why) = q.relevance.get("why").and_then(|v| v.as_str()) {
-                write!(md, " · _{why}_")?;
-            }
-            writeln!(md, "\n")?;
-        }
+        writeln!(md)?;
     }
 
     let marks = store.marks()?;
@@ -357,6 +403,13 @@ pub fn render(store: &Store) -> Result<String> {
             )?;
         }
         writeln!(md)?;
+    }
+
+    // The attendee's manual notes, as pasted (the final report above reconciles them).
+    let notes = store.manual_notes()?;
+    if !notes.trim().is_empty() {
+        writeln!(md, "## My notes\n")?;
+        writeln!(md, "{}\n", notes.trim())?;
     }
 
     // Transcript: consecutive segments of one speaker form a paragraph.
@@ -415,21 +468,53 @@ mod tests {
         q.slot = Some(1);
         let mut c = item(w, "claim", "Latency was halved.", vec![b], 0.9);
         c.slot = Some(1);
-        s.store_window_result(w, "Introductions and results.", &[c, q])
+        s.store_digest_result(0.0, 8.0, w, &[w], "Ada introduced her results.", &[c, q])
             .unwrap();
         s.insert_window(8.0, 9.0, b + 2, b + 2).unwrap();
 
         let md = render(&s).unwrap();
         assert!(md.starts_with("# Test session"));
         assert!(md.contains("| S1 | Ada | moderator-intro | 00:06 |"));
-        assert!(md.contains("1. **Claim** Latency was halved. — Ada (S1) at [00:00]"));
-        assert!(md.contains("   > We halved inference latency."));
-        assert!(md.contains("### [00:00–00:08] Introductions and results."));
-        assert!(md.contains("_(not extracted yet)_"));
-        assert!(md.contains("1/2 windows"));
-        assert!(md.contains("## Quotes"));
+        assert!(md.contains("- **Digests:** 1 (1 windows covered"));
+        assert!(md.contains("## Summary\n\nAda introduced her results."));
+        assert!(md.contains("## Moments"));
+        assert!(md.contains("- *claim* [00:00] Latency was halved."));
+        assert!(md.contains("  > We halved inference latency."));
         assert!(md.contains("**[00:02] Ada (S1):** We halved inference latency. Come talk to me."));
         assert!(!md.contains("## For me"), "no relevance scores yet");
+        assert!(!md.contains("## Top items"), "spam sections are gone");
+    }
+
+    #[test]
+    fn final_report_replaces_summary_and_keeps_quotes() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s
+            .insert_segment(&seg(1, 0.0, 4.0, "We need Rust help."))
+            .unwrap();
+        let w = s.insert_window(0.0, 4.0, a, a).unwrap();
+        let mut ask = item(w, "claim", "Needs Rust help", vec![a], 0.6);
+        ask.slot = Some(1);
+        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", &[ask])
+            .unwrap();
+        let id = s.items().unwrap()[0].id;
+        s.set_manual_notes("Ada wants Rust; email her?").unwrap();
+        s.set_final_report(&serde_json::json!({
+            "summary": "Ada asked for Rust help.",
+            "key_points": [{"text": "Offer help.", "item_ids": [id], "source": "transcript"},
+                           {"text": "Email her.", "item_ids": [], "source": "notes"}],
+            "keep_quotes": [id],
+            "keep_questions": [],
+            "follow_ups": ["Email S1"]
+        }))
+        .unwrap();
+        let md = render(&s).unwrap();
+        assert!(md.contains("## Final\n\nAda asked for Rust help."));
+        assert!(md.contains("1. Offer help. [00:00]"));
+        assert!(md.contains("2. Email her. _(from my notes)_"));
+        assert!(md.contains("**Quotes**\n\n> Needs Rust help"));
+        assert!(md.contains("- [ ] Email S1"));
+        assert!(md.contains("## My notes\n\nAda wants Rust; email her?"));
+        assert!(!md.contains("## Summary"), "final replaces the running summary");
     }
 
     #[test]

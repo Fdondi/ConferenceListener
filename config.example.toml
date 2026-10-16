@@ -24,6 +24,11 @@ min_secs = 60.0      # a window may close at a pause or speaker change after thi
 max_secs = 120.0     # and always closes before this long
 pause_secs = 1.5
 
+[digest]
+secs = 600.0         # every ~10 minutes the LLM folds the new transcript into the
+                     # curated summary and may emit up to 2 quotes, 2 claims and
+                     # 2 questions (0 of each is fine and expected)
+
 [llm]
 url = "http://127.0.0.1:8080"                 # llama-server
 model = "Qwen3-4B-Instruct-2507-Q4_K_M"      # label only; llama-server reports the real one
@@ -53,7 +58,8 @@ timeout_secs = 300
 session_budget_usd = 1.0           # estimated before each call; calls that would exceed it are refused
 auto_escalate = true               # takeaway/hook for hits without asking
 max_auto_per_session = 12
-debrief = true                     # end-of-session debrief when a session finishes
+# The end-of-session step is `tl finalize` (or the Finalize button in the UI): it
+# reconciles the curated summary with your manual notes into the final report.
 
 [priming]
 dir = "data/primes"

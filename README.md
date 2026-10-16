@@ -7,21 +7,25 @@ Local-first listener for talks, panels and round tables. See [`talk-listener-pla
 | Milestone | What you get |
 |---|---|
 | M0 Feasibility | `tl bench rtf / diar / contention / lid`, `tl eval wer` |
-| M1 File mode | `tl process`: transcript, per-window extraction, Markdown report |
+| M1 File mode | `tl process`: transcript, curated digests, Markdown report |
 | M2 Profile and relevance | `tl profile …`, "For me" ranking, `tl relevance`, `tl eval relevance` |
 | M3 Live mode | `tl live` (microphone) and the local web UI (`tl serve`) |
 | M4 Priming | `tl prime`: event pages → speakers, recording rules, who-to-talk-to shortlist |
-| M5 Claude escalation | takeaways and hooks for hits, `tl question`, `tl debrief`, budget and call log |
+| M5 Claude escalation | takeaways and hooks for hits, `tl question`, budget and call log |
+| M7 Curated sessions | ~10-min digests replace per-window spam; manual notes + `tl finalize` reconcile the final report |
 | M6 Multilingual and polish | language routing and ID, overlap flags, cross-session search, speaker-map editing in the UI |
 
 ```
 audio file ─ffmpeg─┐                       ┌─ en: Nemotron-3 diarization + multitalker Parakeet (per-speaker streams)
 microphone ─pw-record┴→ 16 kHz PCM → router ┤
                                             └─ other: Nemotron 3.5 multilingual ASR + Nemotron-3 diarization, merged by time
-  → speaker-attributed segments → SQLite (FTS5) → 60–120 s windows
-  → Qwen3-4B on llama-server (Vulkan iGPU): JSON-schema extraction (claims, asks, quotes, intros)
+  → speaker-attributed segments → SQLite (FTS5) → windows → ~10-minute spans
+  → Qwen3-4B on llama-server (Vulkan iGPU), per span: update the curated summary, emit
+    at most 2 quotes, 2 claims and 2 questions worth keeping (0 is a good answer)
   → relevance: Qwen3-Embedding similarity to my profile, then Qwen3-4B theme scores
-  → hits → Claude (optional): takeaway, hook, question drafts, end-of-session debrief
+  → hits → Claude (optional): takeaway, hook, question drafts
+  → after the talk: paste your manual notes → `tl finalize` / the UI's Finalize button
+    reconciles summary + moments + notes into the final report
   → Markdown report + web UI on localhost
 ```
 
@@ -88,6 +92,8 @@ tl prime --url https://conf.example/sessions/inference-panel --rules-url https:/
 
 This writes `data/primes/<title>.json` with the abstract, speakers and the recording rules. The rules are the model's reading **plus the verbatim sentences from the pages**. The verdict is forced to "unclear" when the pages say nothing, and an organiser's video is not treated as permission for you to record. Fields the pages don't support (affiliations, dates) are dropped rather than guessed.
 
+Priming also picks up to 100 vocabulary words: topical words from the pages that the transcription model has to assemble from many SentencePiece pieces — the jargon, names and acronyms it is likely to mishear. During the session the pipeline corrects near misses toward them (a heard word is only rewritten when the model would have to compose *it* from many pieces too, so common words stay untouched) and counts, per topic tag (`--tag`, default the title's slug), which primed words actually occurred, in `data/primes/vocab-tally.json`. Later primes for the same tag rank words that already proved their worth higher.
+
 With a profile, priming also builds a "worth talking to" shortlist from speaker bios. `--hooks` asks Claude for a reason and an opening line per speaker.
 
 ### 3. During the talk
@@ -101,8 +107,8 @@ tl serve                                              # UI only: prepare, start 
 Before capture starts, the rules are shown and you must confirm unless recording is explicitly allowed (`--yes` skips the prompt). The UI has these tabs:
 - **Before:** prepare a session and read the rules, then start listening.
 - **Profile:** the interview questions and your themes, editable (title, description, kind, weight).
-- **During:** the live transcript (speaker-coloured), with items appearing about a minute after each window. Hits and Claude's notes are pinned at the top. Speaker chips are click-to-rename. There are **Prep my question** and **Mark this moment** buttons.
-- **After:** the debrief, the "For me" ranking, the timeline, marks, the full transcript and a Markdown export. A **Search** tab covers all sessions.
+- **During:** the curated summary in a panel with a countdown to the next digest (~30 s precision, in speech time) and a **Digest now** button to run it early. Below it the live transcript (speaker-coloured), with notable quotes, claims and questions appearing as each digest closes. Hits and Claude's notes are pinned at the top. Speaker chips are click-to-rename. There are **Prep my question** and **Mark this moment** buttons.
+- **After:** a notes field for your manual notes and the **Finalize** button that reconciles them with the transcript into the final report; the "For me" ranking, moments, marks, the full transcript and a Markdown export. A **Search** tab covers all sessions.
 
 Mark items **Useful**, **Not for me** or **I used this** to build the relevance evaluation set.
 
@@ -111,10 +117,11 @@ Mark items **Useful**, **Not for me** or **I used this** to build the relevance 
 ```sh
 tl process talk.mp4 --title "Panel: inference at scale" [--prime …] [--lang auto] [--no-cloud]
 tl process talk.wav --no-llm                               # transcript only; LLM later:
-tl extract    data/sessions/<id>.sqlite                    # (re)runs pending/failed windows (+ relevance, escalation)
+tl extract    data/sessions/<id>.sqlite                    # (re)runs pending/failed digests (+ relevance, escalation)
 tl relevance  data/sessions/<id>.sqlite                    # re-score against the current profile
 tl escalate   data/sessions/<id>.sqlite <item id>          # Claude takeaway (+ hook) for one item
 tl question   data/sessions/<id>.sqlite [--at 1830]        # question drafts from the last 4 minutes before --at
+tl finalize   data/sessions/<id>.sqlite --notes "…"        # reconcile summary + moments + my notes → final report
 tl debrief    data/sessions/<id>.sqlite                    # ranked takeaways, who to talk to, follow-ups
 tl cloud-log  data/sessions/<id>.sqlite [--full]           # what was sent to Claude and what it cost
 tl search     data/sessions/<id>.sqlite speculative decoding
@@ -125,9 +132,11 @@ tl eval relevance data/sessions/<id>.sqlite -k 10           # precision@10 of "f
 ```
 
 The report contains:
-- **Debrief** (Claude): takeaways that cite their sources, who to talk to with an opener, and follow-ups.
+- **Final** (once `tl finalize` or the UI's Finalize has run): the reconciled summary, key points, the kept quotes and questions, and follow-ups.
+- **Summary:** the curated running summary (before finalization).
 - **For me:** items ranked by relevance to your profile, with the reason and the verbatim evidence.
-- **Speakers**, **Notes** (Claude takeaways, hooks, questions), **Top items** by generic importance, **Timeline**, **Quotes**, **Marked moments**.
+- **Moments:** the quotes, claims and questions the digests kept, in order.
+- **Speakers**, **Notes** (Claude takeaways and hooks), **Marked moments**, **My notes** (as pasted).
 - **Transcript:** the full speaker-attributed text.
 
 Quotes and evidence are copied from stored segments; the models only point at segment ids. Hooks follow the plan's template: "*Speaker* said *A* at mm:ss; your *B* addresses it because *C*."
@@ -172,7 +181,7 @@ Takeaways:
 | Multilingual path (Nemotron 3.5 int8 + diarizer), Italian audiobook, 3 min | RTF 0.66, language ID 100% `it` in 6.7 s |
 | Language ID, German audiobook / English AMI | `de` 100% / `en` (the model tags no English: see notes) |
 | Multilingual path on 3 min of 4-speaker AMI | 4 slots, talk-time split close to the multitalker path's |
-| Live mode, 150 s played into a virtual sink | ~0.7 s behind the source; items a few seconds after each 60–120 s window closes |
+| Live mode, 150 s played into a virtual sink | ~0.7 s behind the source; items a few seconds after each digest closes |
 | Relevance on AMI (synthetic designer profile) | usability/design claims scored 0.9, off-topic items ≤ 0.3 |
 
 The multilingual path is about twice as slow as the English one (RTF 0.66 vs 0.32), and LLM contention nearly doubled ASR time in M0. Live non-English sessions may therefore run close to real time while the LLM is busy. Watch the lag shown in the UI; `--threads` and a lighter LLM duty are the levers.
@@ -180,9 +189,10 @@ The multilingual path is about twice as slow as the English one (RTF 0.66 vs 0.3
 ## Design notes and deviations from the plan
 
 - **Spans are segment-id ranges** (`segs: [first, last]`), not seconds. A 4B model points at `#ids` far more reliably than at timestamps. Timestamps are derived from the ranges, so quotes are still pointers into the transcript.
-- **The extraction schema is enforced by llama-server's grammar.** Keys are ordered with the summary first, and every string has a `maxLength`. Without those caps the 4B model sometimes ran on until `max_tokens`. A window that fails twice is marked `failed`, and `tl extract` retries it.
+- **The digest schema is enforced by llama-server's grammar.** Keys are ordered with the summary first, and every string has a `maxLength`. Without those caps the 4B model sometimes ran on until `max_tokens`. A digest that fails twice leaves its windows pending, and `tl extract` retries them.
+- **Digested every ~10 minutes, not per window.** Per-window extraction produced a stream of low-value claims and quotes. The digest instead hands the model the previous curated summary plus the new stretch, and asks for at most two of each — silence is the common case.
 - **Relevance has two stages.**
-  - All claims, asks and quotes are embedded and compared with the themes. A window's top 5 items with similarity ≥ 0.35 go to the local LLM, which scores them per theme with the profile as a fixed prefix (kept in llama-server's cache; `-np 2` gives extraction and relevance a slot each).
+  - Claims, asks, quotes and questions are embedded and compared with the themes. A digest's top 5 items with similarity ≥ 0.35 go to the local LLM, which scores them per theme with the profile as a fixed prefix (kept in llama-server's cache; `-np 2` gives digests and relevance a slot each).
   - `for_me` = max(score × weight). An ask that matches a `capability` theme is flagged; that, or `for_me` ≥ 0.7, triggers escalation.
   - Items keep their embedding similarities (`sim`) and their matched corpus chunks (`chunks`) in `relevance_json`.
 - **No sqlite-vec.** A profile corpus is a few hundred chunks, so a brute-force cosine over vectors held in memory is instant. That avoids a native extension.
@@ -218,10 +228,12 @@ src/audio/          AudioSource trait; FileSource (ffmpeg), MicSource (recorder 
                     PrefixedSource (read-ahead for language ID)
 src/asr/            SpeechEngine trait; multitalker Transcriber (en); multilingual.rs (Nemotron 3.5 + diarizer
                     merge, language ID); SegmentBuilder
-src/store/          SQLite schema (session, speaker, segment, window, item, mark, label, cloud_call, debrief, FTS5)
-src/window.rs       60–120 s window builder
-src/llm/            llama-server client (JsonModel trait); extraction prompt + JSON schema
-src/items.rs        extraction → validated items, verbatim quotes, speaker-intro proposals
+src/store/          SQLite schema (session, speaker, segment, window, digest, item, mark, label, manual_notes,
+                    final_report, cloud_call, debrief, FTS5)
+src/window.rs       60–120 s window builder (transcript chunking; digests span several windows)
+src/llm/            llama-server client (JsonModel trait); digest prompt + JSON schema
+src/items.rs        digests → validated items, verbatim quotes, speaker-intro proposals
+src/finalize.rs     the final pass: reconcile summary + moments + manual notes
 src/embed.rs        embedding client (llama-server --embedding)
 src/profile.rs      profile.toml, corpus (chunks + embeddings), distillation
 src/relevance.rs    embedding prefilter + LLM theme scoring, precision@k

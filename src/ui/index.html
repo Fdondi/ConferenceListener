@@ -222,6 +222,14 @@ ol.plain li { margin: 4px 0; }
 <section id="during" hidden>
   <p class="rules unclear" id="noProfile" hidden>No profile yet, so nothing is matched to your interests. <a href="#profile" data-tab-link="profile">Tell Talk Listener what matters to you</a>.</p>
   <div class="speakers" id="dSpeakers"></div>
+  <div class="panel" id="dDigestPanel">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <h2 style="margin:0">Curated summary</h2>
+      <span class="muted small" id="dCountdown"></span>
+      <button class="btn" id="dDigestNow">Digest now</button>
+    </div>
+    <p id="dSummaryText" class="small"></p>
+  </div>
   <div class="toolbar">
     <button class="btn primary" id="dQuestion">Prep my question</button>
     <input type="text" id="dNote" placeholder="Note for this moment (optional)">
@@ -233,7 +241,7 @@ ol.plain li { margin: 4px 0; }
       <div class="panel drafts" id="drafts" hidden></div>
       <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
       <h2>Feed</h2>
-      <div id="feed"><p class="empty">Items appear here a minute or two into the talk, after each window is analysed.</p></div>
+      <div id="feed"><p class="empty">Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.</p></div>
     </div>
     <div>
       <h2>Transcript</h2>
@@ -245,15 +253,17 @@ ol.plain li { margin: 4px 0; }
 <section id="after" hidden>
   <div class="toolbar">
     <a class="btn" id="exportMd" href="#">Export Markdown</a>
-    <button class="btn" id="aDebrief">Write debrief with Claude</button>
+    <button class="btn primary" id="aFinalize">Finalize</button>
     <span class="error" id="aErr"></span>
   </div>
+  <div class="panel" id="finalPanel"></div>
+  <label class="field"><span>My notes (typed from memory — the final pass reconciles them with the transcript and does not over-trust them)</span>
+    <textarea id="aNotes" rows="4" placeholder="Anything you jotted down during the talk…"></textarea></label>
   <div class="cols wide-left">
     <div>
-      <div class="panel" id="debrief"></div>
       <h2 style="margin-top:20px">For me</h2>
       <div id="forme"></div>
-      <h2 style="margin-top:20px">Timeline</h2>
+      <h2 style="margin-top:20px">Moments</h2>
       <div class="timeline" id="timeline"></div>
     </div>
     <div>
@@ -358,7 +368,7 @@ async function refresh() {
   const d = await api(`/api/session?id=${encodeURIComponent(S.id)}` + (first ? "" : `&seg=${S.lastSeg}`));
   if (first) { S.data = d; } else {
     S.data.segments.push(...d.segments);
-    for (const k of ["speakers", "items", "windows", "marks", "labels", "debrief", "cloud", "meta"]) S.data[k] = d[k];
+    for (const k of ["speakers", "items", "windows", "marks", "labels", "summary", "final", "notes", "debrief", "cloud", "meta"]) S.data[k] = d[k];
   }
   if (d.segments.length) S.lastSeg = d.segments[d.segments.length - 1].id;
   renderDuring(d.segments, first);
@@ -446,6 +456,7 @@ function dedupeQuotes(ranked) {
 
 function renderDuring(newSegs, full) {
   renderSpeakers();
+  renderDigest();
   const items = [...S.data.items].sort((a, b) => b.id - a.id);
   const pinned = $("pinned"), feed = $("feed");
   pinned.innerHTML = ""; feed.innerHTML = "";
@@ -454,7 +465,7 @@ function renderDuring(newSegs, full) {
   for (const it of spots) pinned.appendChild(itemEl(it));
   $("pinnedBox").hidden = !spots.length;
   const rest = items.filter((it) => !spots.includes(it));
-  if (!rest.length && !spots.length) feed.innerHTML = `<p class="empty">Items appear here a minute or two into the talk, after each window is analysed.</p>`;
+  if (!rest.length && !spots.length) feed.innerHTML = `<p class="empty">Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.</p>`;
   for (const it of rest.slice(0, 120)) feed.appendChild(itemEl(it));
   const pending = S.data.windows.filter((w) => w.status !== "done").length;
   $("dInfo").textContent = `${S.data.windows.length} windows` + (pending ? `, ${pending} waiting for the local model` : "");
@@ -507,32 +518,61 @@ $("dQuestion").onclick = async () => {
   b.disabled = false;
 };
 
+// ---- digest panel: current summary, countdown, manual trigger -----------------------
+function renderDigest() {
+  const d = S.data; if (!d) return;
+  const interval = (d.meta && d.meta.digest_secs) || 600;
+  $("dSummaryText").textContent = d.summary
+    || `(nothing yet — the first digest runs about ${Math.round(interval / 60)} minutes in; press “Digest now” to force it)`;
+  const cd = $("dCountdown");
+  if (!S.status || !S.status.live || !S.status.live.running) { cd.textContent = ""; return; }
+  const pending = d.windows.filter((w) => w.status !== "done");
+  if (!pending.length) { cd.textContent = "waiting for the next stretch of speech"; return; }
+  const pos = d.segments.length ? d.segments[d.segments.length - 1].t1 : 0;
+  const spanStart = Math.min(...pending.map((w) => w.t0));
+  const remain = spanStart + interval - pos;
+  cd.textContent = remain > 30
+    ? `next digest in ~${ts(Math.floor(remain / 30) * 30)} of speech`
+    : "digesting…";
+}
+$("dDigestNow").onclick = async () => {
+  const b = $("dDigestNow"); b.disabled = true; b.textContent = "Digesting…";
+  try {
+    const r = await api("/api/digest", { id: S.id });
+    if (!r.digested) $("dCountdown").textContent = r.message || "nothing new to digest";
+    await refresh();
+  } catch (e) { $("dCountdown").textContent = e.message; }
+  b.disabled = false; b.textContent = "Digest now";
+};
+
 // ---- after ------------------------------------------------------------------------
 function renderAfter(force) {
   if (!S.data || (S.tab !== "after" && !force)) return;
   const d = S.data;
   const byItem = new Map(d.items.map((i) => [i.id, i]));
-  const db = d.debrief;
-  $("debrief").innerHTML = db ? `
-    <h2>Debrief</h2><p>${esc(db.summary)}</p>
-    ${db.takeaways?.length ? `<h3>Takeaways</h3><ol class="plain">${db.takeaways.map((t) => `<li>${esc(t.text)} ${(t.item_ids || []).map((id) => byItem.get(id)).filter(Boolean).map((i) => `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>`).join(" ")}</li>`).join("")}</ol>` : ""}
-    ${db.hooks?.length ? `<h3>Who to talk to</h3>${db.hooks.map((h) => `<p><b style="color:${color(h.slot)}">${esc(name(h.slot) || h.speaker)}</b>: ${esc(h.hook)}<br><span class="muted">“${esc(h.opener)}”</span></p>`).join("")}` : ""}
-    ${db.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${db.follow_ups.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}`
-    : `<p class="empty">No debrief yet. ${S.status && S.status.cloud ? "Write one with Claude when the session is over." : "Set ANTHROPIC_API_KEY to write one with Claude."}</p>`;
-  const ranked = d.items.filter((i) => ["claim", "ask", "quote"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
+  const f = d.final;
+  $("finalPanel").innerHTML = f ? `
+    <h2>Final report</h2><p>${esc(f.summary)}</p>
+    ${f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)} ${(k.item_ids || []).map((id) => byItem.get(id)).filter(Boolean).map((i) => `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>`).join(" ")}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : ""}
+    ${(f.keep_quotes || []).length ? `<h3>Quotes</h3>${f.keep_quotes.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<blockquote>${esc(i.text)}<footer>${esc(name(i.slot) || "?")} · <a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a></footer></blockquote>`).join("")}` : ""}
+    ${(f.keep_questions || []).length ? `<h3>Questions</h3><ul>${f.keep_questions.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<li>${esc(i.text)}</li>`).join("")}</ul>` : ""}
+    ${f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    <p class="muted small">Reconciled by ${esc(f.written_by || "the local model")}</p>`
+    : `<h2>Not finalized yet</h2><p class="empty">${d.summary
+      ? "Paste your notes above and press Finalize: the curated summary, the recorded moments and your notes are reconciled into the final report."
+      : "Nothing to finalize: no digest ran in this session (was the local LLM server up?)."}</p>
+    ${d.summary ? `<h3>Curated summary so far</h3><p>${esc(d.summary)}</p>` : ""}`;
+  $("aNotes").value = d.notes || "";
+  const ranked = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
     .sort((a, b) => b.rel.for_me - a.rel.for_me);
   const forme = dedupeQuotes(ranked).slice(0, 15);
   const fm = $("forme"); fm.innerHTML = "";
   if (!forme.length) fm.innerHTML = `<p class="empty">Nothing scored against your profile in this session. Add a profile with <code>tl profile add</code> and run <code>tl relevance</code>.</p>`;
   forme.forEach((it) => fm.appendChild(itemEl(it)));
   const tl = $("timeline"); tl.innerHTML = "";
-  for (const w of d.windows) {
-    const div = document.createElement("div"); div.className = "win";
-    div.innerHTML = `<time>${ts(w.t0)}–${ts(w.t1)}</time> <span>${esc(w.summary || (w.status === "failed" ? "Analysis failed" : "Not analysed yet"))}</span>`;
-    for (const it of d.items.filter((i) => i.window_id === w.id && ["claim", "ask", "takeaway", "hook", "question"].includes(i.kind)))
-      div.appendChild(itemEl(it));
-    tl.appendChild(div);
-  }
+  const moments = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind)).sort((a, b) => a.t0 - b.t0);
+  if (moments.length) moments.forEach((it) => tl.appendChild(itemEl(it)));
+  else tl.innerHTML = `<p class="empty">No notable quotes, claims or questions were recorded.</p>`;
   $("marks").innerHTML = d.marks.length ? `<h2>Marked moments</h2><ul>${d.marks.map((m) => `<li><a href="#" data-t="${m.t}">${ts(m.t)}</a> ${esc(m.note || "")}</li>`).join("")}</ul>` : "";
   const ft = $("fullTranscript"); ft.innerHTML = "";
   appendTurns(ft, d.segments);
@@ -551,12 +591,14 @@ function jumpTo(segId) {
   document.querySelectorAll(".seg.hl").forEach((x) => x.classList.remove("hl"));
   el.classList.add("hl"); el.scrollIntoView({ block: "center" });
 }
-$("aDebrief").onclick = async () => {
-  const b = $("aDebrief"); b.disabled = true; $("aErr").textContent = "";
-  try { await api("/api/debrief", { id: S.id }); await refresh(); renderAfter(); }
+$("aFinalize").onclick = async () => {
+  const b = $("aFinalize"); b.disabled = true; $("aErr").textContent = "";
+  b.textContent = "Reconciling…";
+  try { await api("/api/finalize", { id: S.id, notes: $("aNotes").value }); await refresh(); renderAfter(); }
   catch (e) { $("aErr").textContent = e.message; }
-  b.disabled = false;
+  b.disabled = false; b.textContent = "Finalize";
 };
+$("aNotes").addEventListener("blur", () => api("/api/notes", { id: S.id, notes: $("aNotes").value }).catch(() => {}));
 
 // ---- search -----------------------------------------------------------------------
 async function doSearch() {

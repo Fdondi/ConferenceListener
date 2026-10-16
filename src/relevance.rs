@@ -19,7 +19,7 @@ use crate::llm::{JsonModel, LlamaClient};
 use crate::profile::{Chunk, Corpus, Profile, ThemeKind};
 use crate::store::{ItemRow, SegmentRow, Store};
 
-const SCORED_KINDS: [&str; 3] = ["claim", "ask", "quote"];
+const SCORED_KINDS: [&str; 4] = ["claim", "ask", "quote", "question"];
 /// Corpus chunks at least this similar are recorded as evidence about me.
 const CHUNK_SIM: f64 = 0.45;
 /// A capability scored at least this high on an ask is a hook trigger.

@@ -308,6 +308,61 @@ fn route(
             std::fs::write(path, report::render(&store)?)?;
             Ok(d)
         }
+        (Method::Get, "/api/notes") => {
+            let store = app.store(qid()?)?;
+            Ok(json!({"notes": store.manual_notes()?}))
+        }
+        (Method::Post, "/api/notes") => {
+            let store = app.store(s(body, "id")?)?;
+            store.set_manual_notes(body["notes"].as_str().unwrap_or(""))?;
+            Ok(json!({"ok": true}))
+        }
+        // The final pass: reconcile the curated summary and the manual notes. `notes`
+        // (optional) replaces the stored notes first.
+        (Method::Post, "/api/finalize") => {
+            let id = s(body, "id")?;
+            let notes = body["notes"].as_str().map(str::to_string);
+            let path = app.session_path(id)?;
+            crate::finalize::finalize(&app.cfg, &path, notes.as_deref(), true)
+        }
+        // Manually run the digest now, on whatever windows are waiting (the During
+        // tab's "Digest now" button). Returns how many spans were digested.
+        (Method::Post, "/api/digest") => {
+            let id = s(body, "id")?;
+            let mut store = app.store(id)?;
+            let pending = store.unfinished_windows()?;
+            if pending.is_empty() {
+                return Ok(json!({
+                    "digested": 0,
+                    "message": "nothing new since the last digest; waiting for the next stretch of speech"
+                }));
+            }
+            let prime: Option<Prime> =
+                serde_json::from_value(store.session()?.event_meta).ok();
+            let analyzer = Analyzer::new(&app.cfg, true, true, prime)?;
+            if analyzer.llm.is_none() {
+                bail!("llama-server not reachable at {}", app.cfg.llm.url);
+            }
+            let spans = pipeline::cut_spans(pending, app.cfg.digest.secs);
+            let mut stats = pipeline::ExtractStats::default();
+            for span in &spans {
+                analyzer.digest(&mut store, span, &mut stats)?;
+            }
+            tracing::info!(
+                "manual digest of {id}: {} spans, {} failed",
+                stats.done,
+                stats.failed
+            );
+            Ok(json!({
+                "digested": stats.done,
+                "failed": stats.failed,
+                "message": if stats.done > 0 {
+                    format!("{} digest(s) run", stats.done)
+                } else {
+                    "the digest failed; see the server log".into()
+                }
+            }))
+        }
         (Method::Get, "/api/primes") => {
             let mut out = Vec::new();
             if let Ok(rd) = std::fs::read_dir(&app.cfg.priming.dir) {
@@ -336,6 +391,10 @@ fn route(
                 rules_urls: strings(&body["rules_urls"]),
                 speakers: strings(&body["speakers"]),
                 languages: strings(&body["languages"]),
+                tag: body["tag"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty()),
                 cloud_hooks: body["cloud_hooks"].as_bool().unwrap_or(false),
             };
             let use_cloud = body["cloud"].as_bool().unwrap_or(app.cfg.priming.use_cloud);
@@ -507,13 +566,17 @@ fn session_json(app: &App, id: &str, after_seg: Option<i64>) -> Result<Value> {
     let (spent, _) = store.cloud_spend(None)?;
     Ok(json!({
         "meta": {"id": meta.id, "title": meta.title, "source_mode": meta.source_mode, "started_at": meta.started_at,
-                 "duration": meta.duration_secs, "language": meta.language, "event": meta.event_meta},
+                 "duration": meta.duration_secs, "language": meta.language, "event": meta.event_meta,
+                 "digest_secs": app.cfg.digest.secs},
         "speakers": speakers,
         "segments": segs,
         "items": items,
         "windows": windows,
         "marks": store.marks()?,
         "labels": store.labels()?,
+        "summary": store.latest_summary()?,
+        "final": store.final_report()?,
+        "notes": store.manual_notes()?,
         "debrief": store.debrief()?,
         "cloud": {"spent": spent, "calls": store.cloud_calls()?.len()},
     }))

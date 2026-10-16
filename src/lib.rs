@@ -1,9 +1,10 @@
 //! Talk Listener: local-first listening to talks, panels and round tables.
 //!
 //! audio (file or microphone) → diarization + speaker-attributed streaming ASR (English
-//! multitalker, or multilingual + timestamp merge) → SQLite (FTS5) → 60–120 s windows →
-//! local LLM schema extraction → relevance to my profile (embeddings + local LLM) →
-//! optional Claude escalation (takeaways, hooks, questions, debrief) → report and web UI.
+//! multitalker, or multilingual + timestamp merge) → SQLite (FTS5) → windows → ~10-minute
+//! curated digests (running summary, ≤2 quotes / claims / questions each) on the local
+//! LLM → relevance to my profile (embeddings + local LLM) → optional Claude escalation →
+//! manual notes + final reconciled report → report and web UI.
 
 pub mod asr;
 pub mod audio;
@@ -12,6 +13,7 @@ pub mod cloud;
 pub mod config;
 pub mod embed;
 pub mod escalate;
+pub mod finalize;
 pub mod items;
 pub mod llm;
 pub mod pipeline;
@@ -23,6 +25,7 @@ pub mod search;
 pub mod server;
 pub mod store;
 pub mod text;
+pub mod vocab;
 pub mod window;
 
 /// `mm:ss`, or `h:mm:ss` past one hour.

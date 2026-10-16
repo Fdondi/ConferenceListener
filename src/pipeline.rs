@@ -3,7 +3,10 @@
 //! ```text
 //!  ASR thread:  AudioSource → SpeechEngine → SegmentBuilder ──segments──┐
 //!  main thread: store segments → WindowBuilder → store windows ──ids────┼─► LLM thread (Analyzer):
-//!                                                                      │   extract → items
+//!                                                                      │   accumulate windows into
+//!                                                                      │   ~10-minute spans → digest:
+//!                                                                      │   curated summary + ≤2 each
+//!                                                                      │   of quotes / claims / questions
 //!                                                                      │   → relevance (M2)
 //!                                                                      │   → cloud escalation (M5)
 //! ```
@@ -26,13 +29,14 @@ use crate::config::Config;
 use crate::escalate::Escalator;
 use crate::fmt_ts;
 use crate::items;
-use crate::llm::{LlamaClient, Timings, extract};
+use crate::llm::{LlamaClient, Timings, digest};
 use crate::prime::Prime;
 use crate::profile::Profile;
 use crate::relevance::RelevanceCtx;
 use crate::report;
 use crate::store::{SessionMeta, Store, WindowRow};
 use crate::text::slug;
+use crate::vocab::{VocabBias, VocabTally};
 use crate::window::{ClosedWindow, WindowBuilder, WindowSeg};
 
 /// Confidence of a name from an introduction that matches an expected (primed) speaker.
@@ -252,22 +256,25 @@ impl Analyzer {
             .map(|c| Escalator::new(c, self.profile.as_ref(), self.rel.as_ref()))
     }
 
-    /// Extract one window, then score and escalate it. LLM failures mark the window
-    /// `failed` and are not fatal; storage errors are.
-    pub fn window(
+    /// Digest one span of windows: fold the new transcript into the curated summary and
+    /// keep at most two claims, questions and quotes. LLM failures leave the span's
+    /// windows pending and are not fatal; storage errors are.
+    pub fn digest(
         &self,
         store: &mut Store,
-        window: &WindowRow,
+        span: &[WindowRow],
         stats: &mut ExtractStats,
     ) -> Result<()> {
         let Some(llm) = &self.llm else {
             return Ok(());
         };
-        let segments = store.segments_in_range(window.seg_first, window.seg_last)?;
+        let (first, last) = (span.first().unwrap(), span.last().unwrap());
+        let segments = store.segments_in_range(first.seg_first, last.seg_last)?;
         let speakers = store.speakers()?;
-        match extract::extract_window(llm, &segments, &speakers, &self.expected) {
-            Ok((ex, timings)) => {
-                let built = items::build(window, &segments, &ex);
+        let prev = store.latest_summary()?.unwrap_or_default();
+        match digest::run_digest(llm, &prev, &segments, &speakers, &self.expected) {
+            Ok((d, timings)) => {
+                let built = items::build_digest(first, &segments, &d);
                 for p in &built.speakers {
                     let (name, confidence) =
                         match self.prime.as_ref().and_then(|pr| pr.match_speaker(&p.name)) {
@@ -278,12 +285,20 @@ impl Analyzer {
                         tracing::info!("speaker S{} = {name} ({})", p.slot, p.source);
                     }
                 }
-                store.store_window_result(window.id, &built.summary, &built.items)?;
+                let ids: Vec<i64> = span.iter().map(|w| w.id).collect();
+                store.store_digest_result(
+                    first.t_start,
+                    last.t_end,
+                    first.id,
+                    &ids,
+                    &built.summary,
+                    &built.items,
+                )?;
                 stats.add(&timings);
                 tracing::info!(
-                    "window [{}–{}]: {} items, {:.1} tok/s, prompt {} (cached {})",
-                    fmt_ts(window.t_start),
-                    fmt_ts(window.t_end),
+                    "digest [{}–{}]: {} items, {:.1} tok/s, prompt {} (cached {})",
+                    fmt_ts(first.t_start),
+                    fmt_ts(last.t_end),
                     built.items.len(),
                     timings.predicted_per_second,
                     timings.prompt_n,
@@ -291,13 +306,12 @@ impl Analyzer {
                 );
             }
             Err(e) => {
-                tracing::error!("window {} extraction failed: {e:#}", window.id);
-                store.set_window_status(window.id, "failed")?;
+                tracing::error!("digest [{}–{}] failed: {e:#}", fmt_ts(first.t_start), fmt_ts(last.t_end));
                 stats.failed += 1;
                 return Ok(());
             }
         }
-        self.after_extraction(store, window.id, stats);
+        self.after_extraction(store, first.id, stats);
         Ok(())
     }
 
@@ -330,22 +344,14 @@ impl Analyzer {
         }
     }
 
-    /// End of session: name a lone expected speaker, write the cloud debrief.
+    /// End of session: name a lone expected speaker. The reconciled final report is
+    /// written later by `tl finalize`, once the user's manual notes are in.
     pub fn finish_session(&self, store: &Store) {
         if let Some(p) = &self.prime
             && p.speakers.len() == 1
             && let Err(e) = name_main_speaker(store, &p.speakers[0].name)
         {
             tracing::warn!("{e:#}");
-        }
-        if self.cfg.cloud.debrief
-            && let Some(esc) = self.escalator()
-            && store.items().map(|i| !i.is_empty()).unwrap_or(false)
-        {
-            tracing::info!("writing the end-of-session debrief…");
-            if let Err(e) = esc.debrief(store) {
-                tracing::warn!("debrief failed: {e:#}");
-            }
         }
     }
 }
@@ -560,6 +566,13 @@ fn run_session(
         &model_label(&cfg.models.diar_onnx),
     )?;
     let mut segmenter = SegmentBuilder::new(cfg.segment.clone());
+    // Primed vocabulary → post-ASR correction; None when the prime has no words for
+    // this language's model.
+    let mut bias = spec
+        .prime
+        .as_ref()
+        .filter(|p| !p.vocabulary.is_empty())
+        .and_then(|p| VocabBias::build(cfg, &language, &p.vocabulary));
     if let Some(l) = &live {
         l.update(|s| s.phase = "transcribing".into());
     }
@@ -609,7 +622,10 @@ fn run_session(
     };
     for msg in seg_rx {
         match msg {
-            AsrMsg::Segment(seg) => {
+            AsrMsg::Segment(mut seg) => {
+                if let Some(b) = bias.as_mut() {
+                    b.apply(&mut seg);
+                }
                 let id = store.insert_segment(&seg)?;
                 n_segments += 1;
                 if spec.echo {
@@ -684,6 +700,25 @@ fn run_session(
         asr_wall_secs,
         asr_wall_secs / audio_secs.max(1e-9)
     );
+    // Keep score of which primed words the session actually used, per topic tag, so
+    // future primes for the same tag can favour them.
+    if let Some(b) = bias
+        && let Some(tag) = spec
+            .prime
+            .as_ref()
+            .map(|p| p.topic_tag.as_str())
+            .filter(|t| !t.is_empty())
+    {
+        let distinct = b.used().len();
+        tracing::info!(
+            "vocabulary: {} corrections, {distinct} of the primed words occurred",
+            b.corrections()
+        );
+        let mut tally = VocabTally::load(cfg);
+        if let Err(e) = tally.record(cfg, tag, b.used()) {
+            tracing::warn!("vocabulary tally not written: {e:#}");
+        }
+    }
 
     if let Some(l) = &live {
         l.update(|s| s.phase = "finishing extraction".into());
@@ -719,26 +754,61 @@ fn run_session(
 fn llm_worker(db: &Path, analyzer: &Analyzer, windows: Receiver<i64>) -> Result<ExtractStats> {
     let mut store = Store::open(db)?;
     let mut stats = ExtractStats::default();
+    let mut span: Vec<WindowRow> = Vec::new();
     for id in windows {
-        let window = store.window(id)?;
-        analyzer.window(&mut store, &window, &mut stats)?;
+        let w = store.window(id)?;
+        // Consumed by a manual digest from the UI while this span was open.
+        if w.status == "done" {
+            continue;
+        }
+        span.push(w);
+        if span.last().unwrap().t_end - span.first().unwrap().t_start
+            >= analyzer.cfg.digest.secs
+        {
+            analyzer.digest(&mut store, &span, &mut stats)?;
+            span.clear();
+        }
+    }
+    // The tail of the session is digested too, so the summary covers everything.
+    if !span.is_empty() {
+        analyzer.digest(&mut store, &span, &mut stats)?;
     }
     Ok(stats)
 }
 
-/// Run extraction over every window not yet done (resume / retry).
+/// Group windows into digest spans of at least `secs` of audio (the last span may be
+/// shorter: it is the session's tail). Same boundary as the live `llm_worker`.
+pub fn cut_spans(windows: Vec<WindowRow>, secs: f64) -> Vec<Vec<WindowRow>> {
+    let mut spans = Vec::new();
+    let mut span: Vec<WindowRow> = Vec::new();
+    for w in windows {
+        span.push(w);
+        if span.last().unwrap().t_end - span.first().unwrap().t_start >= secs {
+            spans.push(std::mem::take(&mut span));
+        }
+    }
+    if !span.is_empty() {
+        spans.push(span);
+    }
+    spans
+}
+
+/// Run digests over every window not yet consumed (resume / retry).
 pub fn extract_pending(store: &mut Store, analyzer: &Analyzer) -> Result<ExtractStats> {
     let mut stats = ExtractStats::default();
     let pending = store.unfinished_windows()?;
-    let n = pending.len();
-    for (i, w) in pending.iter().enumerate() {
+    let spans = cut_spans(pending, analyzer.cfg.digest.secs);
+    let n = spans.len();
+    for (i, span) in spans.iter().enumerate() {
+        let first = span.first().unwrap();
+        let last = span.last().unwrap();
         tracing::info!(
-            "window {}/{n} [{}–{}]",
-            i + 1,
-            fmt_ts(w.t_start),
-            fmt_ts(w.t_end)
+            "digest {i}/{n} [{}–{}] ({} windows)",
+            fmt_ts(first.t_start),
+            fmt_ts(last.t_end),
+            span.len()
         );
-        analyzer.window(store, w, &mut stats)?;
+        analyzer.digest(store, span, &mut stats)?;
     }
     Ok(stats)
 }
@@ -762,4 +832,44 @@ pub fn rescore(store: &Store, analyzer: &Analyzer) -> Result<(usize, usize)> {
 
 fn model_label(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(id: i64, t0: f64, t1: f64) -> WindowRow {
+        WindowRow {
+            id,
+            t_start: t0,
+            t_end: t1,
+            seg_first: id,
+            seg_last: id,
+            summary_line: None,
+            status: "pending".into(),
+        }
+    }
+
+    #[test]
+    fn spans_are_cut_at_the_digest_boundary() {
+        // Windows of ~120 s; 10-minute digests take five of them.
+        let ws: Vec<WindowRow> = (0..12)
+            .map(|i| win(i, i as f64 * 120.0, (i + 1) as f64 * 120.0))
+            .collect();
+        let spans = cut_spans(ws, 600.0);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].len(), 5);
+        assert_eq!(spans[1].len(), 5);
+        assert_eq!(spans[2].len(), 2, "the tail is shorter, still digested");
+        // Windows partition across spans.
+        let ids: Vec<i64> = spans.iter().flatten().map(|w| w.id).collect();
+        assert_eq!(ids, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fewer_windows_than_one_digest_is_a_single_span() {
+        let spans = cut_spans(vec![win(0, 0.0, 90.0)], 600.0);
+        assert_eq!(spans.len(), 1);
+        assert!(cut_spans(Vec::new(), 600.0).is_empty());
+    }
 }

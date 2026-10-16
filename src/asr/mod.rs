@@ -8,6 +8,7 @@
 
 pub mod multilingual;
 pub mod segmenter;
+pub mod tokenizer;
 
 use anyhow::{Context, Result, bail};
 use parakeet_rs::{ExecutionConfig, MultitalkerASR};

@@ -5,6 +5,7 @@
 //!
 //! Recording-rule excerpts are copied verbatim from the pages; the model only classifies.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,6 +35,12 @@ pub struct Prime {
     pub speakers: Vec<ExpectedSpeaker>,
     pub rules: RecordingRules,
     pub shortlist: Vec<ShortlistEntry>,
+    /// Topic tag the vocabulary tally is kept under (`--tag`, else the title's slug).
+    pub topic_tag: String,
+    /// Topical words the transcription model likely does not know (at most
+    /// [`VOCAB_MAX`]): the pipeline corrects near misses toward them and counts their
+    /// use per `topic_tag`.
+    pub vocabulary: Vec<String>,
     /// Which model extracted the details.
     pub extracted_by: String,
 }
@@ -77,6 +84,8 @@ pub struct PrimeRequest {
     /// "Name" or "Name, Affiliation".
     pub speakers: Vec<String>,
     pub languages: Vec<String>,
+    /// Topic tag for the vocabulary tally (default: the title's slug).
+    pub tag: Option<String>,
     /// Draft "talk to X about Y" hooks with Claude (needs credentials).
     pub cloud_hooks: bool,
 }
@@ -169,7 +178,7 @@ fn name_tokens(s: &str) -> Vec<String> {
 }
 
 /// 1 − normalised edit distance.
-fn similarity(a: &str, b: &str) -> f64 {
+pub fn similarity(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -285,7 +294,11 @@ the pages say so explicitly. The organisers filming or streaming the session, or
 its video, says nothing about attendees recording: that alone is unclear.
 - recording_summary: one sentence quoting or closely paraphrasing what the pages say about \
 recording, photos or streaming; empty if they say nothing. Do not mention rules (such as \
-the Chatham House rule) the pages do not state.";
+the Chatham House rule) the pages do not state.
+- vocabulary: up to 200 single words specific to this event's topic that a speech \
+transcription model is likely to misrecognize: surnames, product and project names, \
+methods, datasets, jargon. Single words only (surnames, not full names); no generic \
+words a transcription model has no trouble with. Most important first.";
 
 #[derive(Debug, Deserialize)]
 struct ExtractOut {
@@ -305,6 +318,8 @@ struct ExtractOut {
     recording: String,
     #[serde(default)]
     recording_summary: String,
+    #[serde(default)]
+    vocabulary: Vec<String>,
 }
 
 fn extract_schema() -> Value {
@@ -328,10 +343,77 @@ fn extract_schema() -> Value {
             }},
             "recording": {"type": "string", "enum": ["allowed", "not_allowed", "ask_first", "unclear"]},
             "recording_summary": s(300),
+            "vocabulary": {"type": "array", "maxItems": 200, "items": s(40)},
         },
-        "required": ["title", "abstract", "date", "venue", "languages", "speakers", "recording", "recording_summary"],
+        "required": ["title", "abstract", "date", "venue", "languages", "speakers", "recording", "recording_summary", "vocabulary"],
         "additionalProperties": false,
     })
+}
+
+/// The most vocabulary words a prime keeps.
+pub const VOCAB_MAX: usize = 100;
+
+/// Pick the primed vocabulary: candidates from the extraction model plus the speaker
+/// names, affiliations and topics, kept when they occur on the pages and are words the
+/// transcription model has to assemble from many pieces, ranked by how often the pages
+/// mention them and boosted by how often they proved worth priming for this topic tag
+/// before. Stored in the pages' own spelling (`Kubernetes`, not `kubernetes`), so
+/// transcript corrections read naturally.
+fn select_vocabulary(
+    cfg: &Config,
+    p: &Prime,
+    candidates: Vec<String>,
+    page_text: &str,
+) -> Vec<String> {
+    let lang = p.languages.first().map(String::as_str).unwrap_or("en");
+    let Some(tok) = crate::asr::tokenizer::Tokenizer::for_language(cfg, lang) else {
+        return Vec::new();
+    };
+    // How often each word occurs on the pages (lowercase).
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for w in page_text.split(|c: char| !c.is_alphanumeric()) {
+        *counts.entry(w).or_default() += 1;
+    }
+    // Seed with the essentials even when the model's list is thin.
+    let mut seeds: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    seeds.push(p.title.as_str());
+    for s in &p.speakers {
+        seeds.push(s.name.as_str());
+        seeds.push(s.affiliation.as_str());
+        seeds.extend(s.topics.iter().map(String::as_str));
+    }
+    let tally = crate::vocab::VocabTally::load(cfg);
+    let mut seen = std::collections::HashSet::new();
+    let mut scored: Vec<(f64, String)> = Vec::new();
+    for word in seeds
+        .iter()
+        .flat_map(|c| c.split(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '\''))
+        .filter(|w| w.chars().count() >= 4)
+    {
+        let lower = word.to_lowercase();
+        if !seen.insert(lower.clone()) {
+            continue;
+        }
+        let Some(&occ) = counts.get(lower.as_str()) else {
+            continue; // not on the pages: an invention, or a word-form mismatch
+        };
+        if !tok.unknown(&lower) {
+            continue; // the transcription model already writes this easily
+        }
+        let boost = tally.count(&p.topic_tag, &lower) as f64;
+        scored.push((occ as f64 * (1.0 + boost), word.to_string()));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    tracing::info!(
+        "vocabulary: {} candidates, kept the top {} unknown to the {lang} model",
+        scored.len(),
+        scored.len().min(VOCAB_MAX)
+    );
+    scored
+        .into_iter()
+        .take(VOCAB_MAX)
+        .map(|(_, w)| w)
+        .collect()
 }
 
 /// Fetch and extract. `model` is the local LLM or Claude (public page text only).
@@ -385,7 +467,7 @@ pub fn prime(cfg: &Config, model: &dyn JsonModel, req: &PrimeRequest) -> Result<
             EXTRACT_SYSTEM,
             &user,
             &extract_schema(),
-            2500,
+            4000,
         )?)
         .context("priming output")?;
         if p.title.is_empty() {
@@ -426,6 +508,7 @@ pub fn prime(cfg: &Config, model: &dyn JsonModel, req: &PrimeRequest) -> Result<
             p.rules.recording = "unclear".into();
             p.rules.summary.clear();
         }
+        p.vocabulary = select_vocabulary(cfg, &p, out.vocabulary, &page_text);
     }
     if p.title.is_empty() {
         p.title = pages
@@ -460,6 +543,12 @@ pub fn prime(cfg: &Config, model: &dyn JsonModel, req: &PrimeRequest) -> Result<
     if !req.languages.is_empty() {
         p.languages = req.languages.clone();
     }
+    p.topic_tag = req
+        .tag
+        .clone()
+        .unwrap_or_else(|| slug(&p.title))
+        .trim()
+        .to_lowercase();
     Ok(p)
 }
 
@@ -645,6 +734,46 @@ mod tests {
         assert!(!grounded("University of Pisa / INRIA", page));
         assert!(grounded("UB2.252A", page));
         assert!(grounded("", page));
+    }
+
+    #[test]
+    fn vocabulary_is_grounded_unknown_and_tally_boosted() {
+        if !Path::new("models/asr").join("tokenizer.model").exists() {
+            return; // models not fetched: skip, not fail
+        }
+        let mut cfg = Config::default();
+        let dir = std::env::temp_dir().join("tl-prime-vocab-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        cfg.priming.dir = dir.clone();
+        let p = Prime {
+            title: "WebGraph and huge graphs".into(),
+            languages: vec!["en".into()],
+            speakers: vec![ExpectedSpeaker {
+                name: "Sebastiano Vigna".into(),
+                ..Default::default()
+            }],
+            topic_tag: "graphs".into(),
+            ..Default::default()
+        };
+        let page = "webgraph webgraph webgraph vigna the and about";
+        // "Pisazzz" is invented (not on the pages); "the"/"about" never come up as
+        // candidates because they are known words.
+        let cands = vec!["WebGraph".to_string(), "Vigna".to_string(), "Pisazzz".to_string()];
+        let v = select_vocabulary(&cfg, &p, cands, page);
+        assert_eq!(v, vec!["WebGraph".to_string(), "Vigna".to_string()]);
+
+        // A word that proved itself in past transcripts ranks above a more frequent one.
+        let mut tally = crate::vocab::VocabTally::load(&cfg);
+        let mut used = HashMap::new();
+        used.insert("vigna".to_string(), 5);
+        tally.record(&cfg, "graphs", &used).unwrap();
+        let v2 = select_vocabulary(
+            &cfg,
+            &p,
+            vec!["WebGraph".into(), "Vigna".into()],
+            page,
+        );
+        assert_eq!(v2, vec!["Vigna".to_string(), "WebGraph".to_string()]);
     }
 
     #[test]

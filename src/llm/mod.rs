@@ -1,6 +1,7 @@
 //! Local LLM access through llama-server's OpenAI-compatible chat endpoint, with
 //! JSON-schema-constrained output.
 
+pub mod digest;
 pub mod extract;
 
 use std::time::Duration;

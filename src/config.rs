@@ -12,6 +12,7 @@ pub struct Config {
     pub asr: AsrConfig,
     pub segment: SegmentConfig,
     pub window: WindowConfig,
+    pub digest: DigestConfig,
     pub llm: LlmConfig,
     pub embed: EmbedConfig,
     pub profile: ProfileConfig,
@@ -138,6 +139,21 @@ impl Default for WindowConfig {
     }
 }
 
+/// Curated digests: every `secs` of audio the LLM folds the new transcript into the
+/// running summary and emits at most a couple of notable quotes, claims and questions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DigestConfig {
+    /// Seconds of transcript per digest.
+    pub secs: f64,
+}
+
+impl Default for DigestConfig {
+    fn default() -> Self {
+        Self { secs: 600.0 }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
@@ -233,8 +249,6 @@ pub struct CloudConfig {
     pub auto_escalate: bool,
     /// At most this many automatic escalations per session.
     pub max_auto_per_session: usize,
-    /// Write an end-of-session debrief when a session finishes.
-    pub debrief: bool,
 }
 
 impl Default for CloudConfig {
@@ -249,7 +263,6 @@ impl Default for CloudConfig {
             session_budget_usd: 1.0,
             auto_escalate: true,
             max_auto_per_session: 12,
-            debrief: true,
         }
     }
 }

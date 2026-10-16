@@ -1,5 +1,5 @@
 -- One SQLite file per session. Timestamps are seconds from the start of the audio.
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE IF NOT EXISTS session (
     id              TEXT PRIMARY KEY,
@@ -62,6 +62,31 @@ CREATE TABLE IF NOT EXISTS item (
     escalated      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS item_window ON item (window_id);
+
+-- Curated digests: every ~10 minutes the LLM folds the new transcript into the running
+-- `summary`. Digest items live in `item`, anchored to the first window of the span.
+CREATE TABLE IF NOT EXISTS digest (
+    id          INTEGER PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    t_start     REAL NOT NULL,
+    t_end       REAL NOT NULL,
+    summary     TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- My manual notes for a session (pasted at the end; may be inaccurate).
+CREATE TABLE IF NOT EXISTS manual_notes (
+    session_id  TEXT PRIMARY KEY,
+    notes       TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
+
+-- Final reconciled report (summary, key points, kept quotes/questions, follow-ups).
+CREATE TABLE IF NOT EXISTS final_report (
+    session_id TEXT PRIMARY KEY,
+    json       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 
 -- Unused in session files: the profile corpus lives in <profile.dir>/corpus.sqlite.
 CREATE TABLE IF NOT EXISTS profile_chunk (

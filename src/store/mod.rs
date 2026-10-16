@@ -129,7 +129,17 @@ pub struct CloudCallRow {
 }
 
 /// Item types the local LLM produces per window; re-extraction replaces only these.
-pub const EXTRACTED_KINDS: [&str; 3] = ["claim", "ask", "quote"];
+/// `ask` only appears in sessions from before digests replaced per-window extraction.
+pub const EXTRACTED_KINDS: [&str; 4] = ["claim", "ask", "quote", "question"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DigestRow {
+    pub id: i64,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub summary: String,
+    pub created_at: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchHit {
@@ -710,6 +720,122 @@ impl Store {
             .conn
             .query_row(
                 "SELECT json FROM debrief WHERE session_id = ?1",
+                [&self.session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    // ---- digests ----------------------------------------------------------------------
+
+    /// One digest every ~`digest.secs` of audio: the updated curated summary plus the
+    /// items the LLM surfaced (at most two claims, questions and quotes each). Items are
+    /// anchored to the first window of the span; `window_ids` are all windows consumed.
+    pub fn store_digest_result(
+        &mut self,
+        t_start: f64,
+        t_end: f64,
+        anchor_window_id: i64,
+        window_ids: &[i64],
+        summary: &str,
+        items: &[ItemRow],
+    ) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM item WHERE window_id = ?1 AND type IN ('claim', 'ask', 'quote', 'question')",
+            [anchor_window_id],
+        )?;
+        for it in items {
+            tx.execute(
+                "INSERT INTO item (window_id, type, text, slot, span_refs_json, relevance_json, escalated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    anchor_window_id,
+                    it.kind,
+                    it.text,
+                    it.slot.map(|s| s as i64),
+                    serde_json::to_string(&it.spans)?,
+                    serde_json::to_string(&it.relevance)?,
+                    it.escalated as i64
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO digest (session_id, t_start, t_end, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.session_id, t_start, t_end, summary, now_rfc3339()],
+        )?;
+        let digest_id = tx.last_insert_rowid();
+        for id in window_ids {
+            tx.execute("UPDATE window SET status = 'done' WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(digest_id)
+    }
+
+    /// Mark a digest's span as failed (extraction error): windows stay pending.
+    pub fn digests(&self) -> Result<Vec<DigestRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, t_start, t_end, summary, created_at FROM digest
+             WHERE session_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(DigestRow {
+                id: r.get(0)?,
+                t_start: r.get(1)?,
+                t_end: r.get(2)?,
+                summary: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The latest curated summary, when at least one digest ran.
+    pub fn latest_summary(&self) -> Result<Option<String>> {
+        Ok(self.digests()?.pop().map(|d| d.summary))
+    }
+
+    // ---- manual notes, final report ---------------------------------------------------
+
+    pub fn manual_notes(&self) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT notes FROM manual_notes WHERE session_id = ?1",
+                [&self.session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_manual_notes(&self, notes: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO manual_notes (session_id, notes, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id) DO UPDATE
+               SET notes = excluded.notes, updated_at = excluded.updated_at",
+            params![self.session_id, notes, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_final_report(&self, json: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO final_report (session_id, json, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id) DO UPDATE
+               SET json = excluded.json, created_at = excluded.created_at",
+            params![self.session_id, json.to_string(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn final_report(&self) -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM final_report WHERE session_id = ?1",
                 [&self.session_id],
                 |r| r.get(0),
             )

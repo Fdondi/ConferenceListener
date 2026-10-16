@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::llm::extract::{Extraction, Statement};
+use crate::llm::digest::Digest;
+use crate::llm::extract::{Extraction, SpeakerIntro, Statement};
 use crate::store::{ItemRow, SegmentRow, SpanRefs, WindowRow};
 
 /// Confidence given to names picked up from introductions in the transcript.
@@ -66,15 +67,22 @@ pub fn build(window: &WindowRow, segments: &[SegmentRow], ex: &Extraction) -> Wi
             escalated: false,
         });
     }
+    out.speakers = intro_proposals(segments, &ex.speaker_intros);
+    out
+}
+
+/// Validate the LLM's speaker introductions against the transcript they came from.
+fn intro_proposals(segments: &[SegmentRow], intros: &[SpeakerIntro]) -> Vec<SpeakerProposal> {
     let window_text = segments
         .iter()
         .map(|s| s.text.to_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    for intro in &ex.speaker_intros {
+    let mut out = Vec::new();
+    for intro in intros {
         let name = intro.name.trim();
         let plausible_slot = (0..8).contains(&intro.slot);
-        // Guard against invented names: some part of the name must appear in the window.
+        // Guard against invented names: some part of the name must appear in the transcript.
         let mentioned = name
             .split_whitespace()
             .filter(|p| p.chars().count() >= 3)
@@ -85,7 +93,7 @@ pub fn build(window: &WindowRow, segments: &[SegmentRow], ex: &Extraction) -> Wi
         let slot = intro.slot as usize;
         let said_by_self =
             resolve(segments, &intro.segs).is_some_and(|refs| refs.iter().all(|s| s.slot == slot));
-        out.speakers.push(SpeakerProposal {
+        out.push(SpeakerProposal {
             slot,
             name: name.to_string(),
             confidence: INTRO_CONFIDENCE,
@@ -96,6 +104,54 @@ pub fn build(window: &WindowRow, segments: &[SegmentRow], ex: &Extraction) -> Wi
             },
         });
     }
+    out
+}
+
+/// Build the items of one digest: at most two claims, questions and quotes, validated
+/// against the digest range's real segments. `anchor` is the window row the items are
+/// stored under (the first window of the span); `segments` must cover the whole span.
+pub fn build_digest(anchor: &WindowRow, segments: &[SegmentRow], ex: &Digest) -> WindowItems {
+    let mut out = WindowItems {
+        summary: ex.summary.trim().to_string(),
+        ..Default::default()
+    };
+    for (kind, list) in [("claim", &ex.claims), ("question", &ex.questions)] {
+        for st in list {
+            if let Some(mut item) = statement_item(anchor, segments, kind, st) {
+                // A question's "importance" is not meaningful; do not rank on it.
+                if kind == "question" {
+                    item.relevance.remove("importance");
+                }
+                out.items.push(item);
+            }
+        }
+    }
+    for q in &ex.quote_spans {
+        let Some(refs) = resolve(segments, &q.segs) else {
+            continue;
+        };
+        let text = refs
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut relevance = Map::new();
+        relevance.insert("importance".into(), Value::from(0.5));
+        if !q.why.trim().is_empty() {
+            relevance.insert("why".into(), Value::from(q.why.trim()));
+        }
+        out.items.push(ItemRow {
+            id: 0,
+            window_id: anchor.id,
+            kind: "quote".into(),
+            text,
+            slot: Some(majority_slot(&refs)),
+            spans: span_refs(&refs),
+            relevance,
+            escalated: false,
+        });
+    }
+    out.speakers = intro_proposals(segments, &ex.speaker_intros);
     out
 }
 
@@ -264,5 +320,28 @@ mod tests {
         assert_eq!(w.speakers[0].name, "Grace Hopper");
         assert_eq!(w.speakers[0].slot, 1);
         assert_eq!(w.speakers[0].source, "moderator-intro");
+    }
+
+    #[test]
+    fn digest_items_are_validated_and_capped_kinds() {
+        let d = crate::llm::digest::parse(
+            r#"{"summary":" Results and hiring.",
+            "claims":[{"text":"Inference cost cut by 40%.","slot":1,"segs":[11,11],"importance":0.8}],
+            "questions":[{"text":"Does it run on iGPUs?","slot":1,"segs":[12,12],"importance":0.9}],
+            "quote_spans":[{"segs":[12,11],"why":"numbers"}],
+            "speaker_intros":[]}"#,
+        )
+        .unwrap();
+        let w = build_digest(&window(), &segments(), &d);
+        assert_eq!(w.summary, "Results and hiring.");
+        let kinds: Vec<&str> = w.items.iter().map(|i| i.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["claim", "question", "quote"]);
+        let q = w.items.iter().find(|i| i.kind == "question").unwrap();
+        assert!(
+            !q.relevance.contains_key("importance"),
+            "questions are not ranked on importance"
+        );
+        let quote = w.items.iter().find(|i| i.kind == "quote").unwrap();
+        assert!(quote.text.contains("forty percent"), "quotes are verbatim");
     }
 }

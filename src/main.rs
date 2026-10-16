@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use parakeet_rs::sortformer::DiarizationConfig;
 use talk_listener::bench::{self, diar::Profile as DiarProfile};
 use talk_listener::cloud::CloudClient;
 use talk_listener::config::{Config, Latency};
+use talk_listener::finalize;
 use talk_listener::llm::{JsonModel, LlamaClient};
 use talk_listener::pipeline::{self, Analyzer, LiveOptions, LiveState, ProcessOptions};
 use talk_listener::prime::{self, Prime, PrimeRequest};
@@ -97,6 +98,20 @@ enum Cmd {
     Serve,
     /// Run LLM extraction on windows that are pending or failed, then rewrite the report.
     Extract { db: PathBuf },
+    /// Finalize a session: paste your manual notes and reconcile them with the
+    /// transcript into the final report (Claude when available, else the local LLM).
+    Finalize {
+        db: PathBuf,
+        /// Your manual notes (default: read from stdin when the terminal is a TTY).
+        #[arg(long)]
+        notes: Option<String>,
+        /// Read the manual notes from this file.
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
+        /// Never use Claude for the final pass.
+        #[arg(long)]
+        no_cloud: bool,
+    },
     /// Score a session's items against the current profile (after `tl profile add`).
     Relevance { db: PathBuf },
     /// Prepare a session from the event page(s): speakers, recording rules, shortlist.
@@ -115,6 +130,9 @@ enum Cmd {
         /// Session language(s), e.g. --lang it.
         #[arg(long = "lang")]
         languages: Vec<String>,
+        /// Topic tag the vocabulary tally is kept under (default: the title's slug).
+        #[arg(long)]
+        tag: Option<String>,
         /// Read the pages with Claude instead of the local LLM (public page text only).
         #[arg(long)]
         cloud: bool,
@@ -430,12 +448,36 @@ fn main() -> Result<()> {
             }
             let stats = pipeline::extract_pending(&mut store, &analyzer)?;
             println!(
-                "{} windows extracted, {} failed, {:.1} tok/s",
+                "{} digests written, {} failed, {:.1} tok/s",
                 stats.done,
                 stats.failed,
                 stats.tokens_per_sec()
             );
             write_report(&db, &store)?;
+        }
+        Cmd::Finalize {
+            db,
+            notes,
+            notes_file,
+            no_cloud,
+        } => {
+            let notes = match (notes, notes_file) {
+                (Some(n), _) => Some(n),
+                (None, Some(f)) => Some(std::fs::read_to_string(&f)?),
+                (None, None) => {
+                    if std::io::stdin().is_terminal() {
+                        println!(
+                            "Paste your manual notes (from memory; accuracy optional), finish with Ctrl-D:"
+                        );
+                    }
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    Some(buf).filter(|b| !b.trim().is_empty())
+                }
+            };
+            let f = finalize::finalize(&cfg, &db, notes.as_deref(), !no_cloud)?;
+            println!("\n{}\n", f["summary"].as_str().unwrap_or(""));
+            println!("final report written: {}", db.with_extension("md").display());
         }
         Cmd::Relevance { db } => {
             let store = Store::open(&db)?;
@@ -453,6 +495,7 @@ fn main() -> Result<()> {
             title,
             speakers,
             languages,
+            tag,
             cloud,
             hooks,
             out,
@@ -463,6 +506,7 @@ fn main() -> Result<()> {
                 rules_urls,
                 speakers,
                 languages,
+                tag,
                 cloud_hooks: hooks,
             };
             let use_cloud = cloud || cfg.priming.use_cloud;
@@ -756,6 +800,34 @@ fn print_prime(p: &Prime) {
             }
         }
     }
+    if !p.vocabulary.is_empty() {
+        println!(
+            "\nvocabulary: {} words the transcription model likely does not know (tag {})",
+            p.vocabulary.len(),
+            p.topic_tag
+        );
+        println!("  {}", wrapped_words(&p.vocabulary, 96));
+    }
+}
+
+/// Words comma-joined and wrapped into lines of at most `width` characters.
+fn wrapped_words(words: &[String], width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for w in words {
+        let extra = w.chars().count() + if line.is_empty() { 0 } else { 2 };
+        if !line.is_empty() && line.chars().count() + extra > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push_str(", ");
+        }
+        line.push_str(w);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines.join("\n  ")
 }
 
 fn profile_cmd(cfg: &Config, cmd: ProfileCmd) -> Result<()> {
