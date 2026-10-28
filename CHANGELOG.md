@@ -30,6 +30,45 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.8.0] — 2026-10-28
+- Agent: claude
+- Conversation/turn: 1/3 (turns 1–2 were analysis only, no changes)
+- Changed: the local LLM server's context and KV cache type are configurable:
+  `ctx_size`, `parallel` and `kv_cache` under `[llm]` (defaults 16384, 2, f16, as
+  before). Two selectors next to "Local LLM" in the web UI header change context and KV
+  cache at runtime, saved in `data/llm-server.json`. A llama-server that `tl` started is
+  restarted with the new settings as soon as no request is running on it: right away
+  when idle, otherwise before the next local LLM call, so a digest is never cut off. The
+  header shows "restart pending" until then. A quantized cache (q8_0, q4_0, …) adds
+  `-fa on -ctk <type> -ctv <type>`. Settings that leave a slot smaller than
+  `[digest] compact_tokens` + 2500 tokens are refused. The flags each server was started
+  with are recorded in `data/logs/<name>.args` and in `model-servers.log`.
+  `scripts/start-servers.sh` takes `LLM_CTX`, `LLM_PARALLEL` and `LLM_KV`.
+
+## [0.7.0] — 2026-10-21
+- Agent: claude
+- Conversation/turn: 1/1
+- Changed: a model picker in the web UI header chooses Claude Haiku 5.5, Sonnet 5.5 or
+  Opus 5.5 and the effort level, or the local model only. It is saved in
+  `data/cloud-choice.json` and applies from the next call, also in a running session and
+  the CLI. Haiku requests skip the server-side fallback (Haiku has none), and Haiku 5.5
+  is priced at its own rates, including the higher rate above a 100K-token prompt. The
+  header shows what Claude cost for the open talk and since `tl` started. Finalize calls
+  are now logged in the session and count against its budget. When Claude is chosen but
+  unreachable (offline, DNS, timeout) or has no credentials, finalize falls back on the
+  local LLM and the UI or CLI shows a warning. New "Ask about this talk" panel under the
+  final report (and `tl ask`): Claude answers from the whole transcript, with `[mm:ss]`
+  links into it; the local LLM answers from the lines that match the question. Turns are
+  stored in a new `qa` table and listed in the Markdown report. Once there are questions,
+  "Finalize conversation" re-runs the final pass with the previous report and the
+  conversation, which fixes what the conversation found and adds an "Explained" section
+  for the background that needed explaining.
+
+## [0.6.0] — 2026-10-20
+- Agent: cursor
+- Conversation/turn: 1/1
+- Changed: `tl` starts the local llama-server and embedding server when a command needs them and they are not already up. Servers it started are stopped after a successful finalize (CLI or the UI button), and also after 30 minutes with no LLM or embedding request. A server already running (typically via `scripts/start-servers.sh`) is left alone.
+
 ## [0.5.0] — 2026-10-16
 - Agent: mistral
 - Conversation/turn: 1/1

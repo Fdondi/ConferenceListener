@@ -173,6 +173,17 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     pub temperature: f32,
     pub timeout_secs: u64,
+    /// Launch settings for a llama-server `tl` starts itself; one already running (e.g.
+    /// from `scripts/start-servers.sh`) keeps its own. The web UI header overrides them
+    /// at runtime (`data/llm-server.json`), restarting the server when it is idle.
+    /// Total context in tokens, shared out across `parallel` slots.
+    pub ctx_size: u32,
+    /// Server slots, each with its own prompt cache (digests and relevance get one each).
+    pub parallel: u32,
+    /// KV cache type for K and V: f16, q8_0 (half the memory, near-lossless), q4_0 (a
+    /// quarter, some loss). Quantized types run with flash attention, which llama.cpp
+    /// requires for them.
+    pub kv_cache: String,
 }
 
 impl Default for LlmConfig {
@@ -183,6 +194,9 @@ impl Default for LlmConfig {
             max_tokens: 700,
             temperature: 0.2,
             timeout_secs: 300,
+            ctx_size: 16384,
+            parallel: 2,
+            kv_cache: "f16".into(),
         }
     }
 }

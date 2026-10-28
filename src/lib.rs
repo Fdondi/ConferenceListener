@@ -4,8 +4,9 @@
 //! multitalker, or multilingual + timestamp merge) → SQLite (FTS5) → windows → ~10-minute
 //! curated digests (running summary, ≤2 quotes / claims / questions each) on the local
 //! LLM → relevance to my profile (embeddings + local LLM) → optional Claude escalation →
-//! manual notes + final reconciled report → report and web UI.
+//! manual notes + final reconciled report → follow-up questions (`ask`) → report and web UI.
 
+pub mod ask;
 pub mod asr;
 pub mod audio;
 pub mod bench;
@@ -16,6 +17,7 @@ pub mod escalate;
 pub mod finalize;
 pub mod items;
 pub mod llm;
+pub mod model_servers;
 pub mod pipeline;
 pub mod prime;
 pub mod profile;

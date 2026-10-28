@@ -122,6 +122,16 @@ pub struct MarkRow {
     pub created_at: String,
 }
 
+/// One follow-up question about the talk and its answer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QaRow {
+    pub id: i64,
+    pub at: String,
+    pub question: String,
+    pub answer: String,
+    pub model: String,
+}
+
 /// One cloud request as logged (see `cloud_call` in the schema).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CloudCallRow {
@@ -901,6 +911,32 @@ impl Store {
             )
             .optional()?;
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    // ---- follow-up questions ----------------------------------------------------------
+
+    pub fn add_qa(&self, question: &str, answer: &str, model: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO qa (session_id, at, question, answer, model) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.session_id, now_rfc3339(), question, answer, model],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn qa(&self) -> Result<Vec<QaRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, at, question, answer, model FROM qa WHERE session_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([&self.session_id], |r| {
+            Ok(QaRow {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                question: r.get(2)?,
+                answer: r.get(3)?,
+                model: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- search ---------------------------------------------------------------------

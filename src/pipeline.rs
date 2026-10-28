@@ -196,13 +196,17 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
-    /// `use_llm`: connect to llama-server (skipped if unreachable). `use_cloud`: allow
+    /// `use_llm`: connect to llama-server (skipped if unreachable). A session run calls
+    /// `model_servers::prepare_for_session` first, which starts a local server in the
+    /// background; the client is kept while that start is in flight. `use_cloud`: allow
     /// cloud calls if credentials exist.
     pub fn new(cfg: &Config, use_llm: bool, use_cloud: bool, prime: Option<Prime>) -> Result<Self> {
         let llm = if use_llm {
             let c = LlamaClient::new(&cfg.llm)?;
-            if c.healthy() {
+            if c.healthy() || crate::model_servers::llm_starting() {
                 Some(c)
+            } else if crate::model_servers::llm_boot_failed() {
+                None
             } else {
                 tracing::warn!(
                     "llama-server not reachable at {}; transcribing only (run `tl extract` later)",
@@ -606,6 +610,12 @@ fn run_session(
     } else {
         (None, 0.0)
     };
+    if spec.use_llm {
+        if let Some(l) = &live {
+            l.update(|s| s.phase = "starting models".into());
+        }
+        crate::model_servers::prepare_for_session();
+    }
     let analyzer = Arc::new(Analyzer::new(
         cfg,
         spec.use_llm,
@@ -847,6 +857,14 @@ fn run_session(
 
     let report_path = db_path.with_extension("md");
     std::fs::write(&report_path, report::render(&store)?)?;
+    // Finalize can run while the tail is still being digested. It stops the servers
+    // it owns, and a digest still in flight may start them again; once that work has
+    // finished, stop them if the final report is already stored.
+    if store.final_report()?.is_some() {
+        if let Err(e) = crate::model_servers::stop_if_autostarted() {
+            tracing::warn!("model servers stayed up after finalize: {e:#}");
+        }
+    }
     if let Some(l) = &live {
         l.update(|s| s.phase = "done".into());
     }

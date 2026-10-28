@@ -3,19 +3,24 @@
 //! - The static system prefix (instructions + my profile) carries `cache_control`, so
 //!   repeated calls in a session read it from the prompt cache.
 //! - Output is constrained with `output_config.format` (JSON schema).
-//! - Server-side fallback (`fallbacks: "default"`) retries a safety decline on another model.
+//! - Server-side fallback (`fallbacks: "default"`) retries a safety decline on another model
+//!   (not on Haiku, which has none).
+//! - Model and effort are what the user picked in the web UI header (`data/cloud-choice.json`),
+//!   read on every call so long-lived clients follow a change; `[cloud]` is the default. The
+//!   same picker can switch Claude off in favour of the local LLM.
 //! - Every call is appended to `data/cloud-log.jsonl` (what was sent, what came back, cost);
 //!   session calls are also logged in the session database and checked against its budget.
 //!
 //! Only text leaves the device: transcript excerpts, extracted items, the profile.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{CloudConfig, Config};
@@ -25,6 +30,134 @@ use crate::store::{CloudCallRow, Store, now_rfc3339};
 const API_VERSION: &str = "2023-06-01";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// The models offered in the web UI: (id, label).
+pub const MODELS: &[(&str, &str)] = &[
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+];
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Spend of every Claude call since this process started, in micro-dollars.
+static PROCESS_SPEND: AtomicU64 = AtomicU64::new(0);
+
+/// USD spent on Claude since `tl` started (all sessions, priming included).
+pub fn process_spend_usd() -> f64 {
+    PROCESS_SPEND.load(Ordering::Relaxed) as f64 / 1e6
+}
+
+/// Which model answers: Claude (`provider = "claude"`, with `model` and `effort`) or the
+/// local LLM (`provider = "local"`: no cloud calls at all).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl Choice {
+    pub fn is_local(&self) -> bool {
+        self.provider == "local"
+    }
+
+    fn default_for(cfg: &CloudConfig) -> Self {
+        Self {
+            provider: "claude".into(),
+            model: cfg.model.clone(),
+            effort: cfg.effort.clone(),
+        }
+    }
+}
+
+/// `data/`: next to the sessions directory (holds the cloud log and the model choice).
+pub(crate) fn data_dir(cfg: &Config) -> PathBuf {
+    cfg.storage
+        .sessions_dir
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf)
+}
+
+fn read_choice(path: &Path) -> Option<Choice> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The current choice: the one saved from the web UI, or the `[cloud]` config.
+pub fn choice(cfg: &Config) -> Choice {
+    read_choice(&data_dir(cfg).join("cloud-choice.json"))
+        .unwrap_or_else(|| Choice::default_for(&cfg.cloud))
+}
+
+/// Save the choice; every client (also in a running session) uses it from its next call.
+pub fn set_choice(cfg: &Config, c: &Choice) -> Result<()> {
+    if !matches!(c.provider.as_str(), "claude" | "local") {
+        bail!("unknown provider {:?} (claude | local)", c.provider);
+    }
+    if !MODELS.iter().any(|(id, _)| *id == c.model) && c.model != cfg.cloud.model {
+        bail!("unknown model {:?}", c.model);
+    }
+    if !EFFORTS.contains(&c.effort.as_str()) {
+        bail!("unknown effort {:?} ({})", c.effort, EFFORTS.join(" | "));
+    }
+    let dir = data_dir(cfg);
+    if !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&dir)?;
+    }
+    std::fs::write(dir.join("cloud-choice.json"), serde_json::to_string_pretty(c)?)?;
+    tracing::info!(
+        "model choice: {}",
+        if c.is_local() {
+            "local LLM".to_string()
+        } else {
+            format!("{} at effort {}", c.model, c.effort)
+        }
+    );
+    Ok(())
+}
+
+/// True when `e` comes from not reaching the API at all (offline, DNS, timeout), as
+/// opposed to an answer from it: the cue to fall back on the local LLM.
+pub fn is_unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
+    })
+}
+
+/// Run a post-session step (finalize, questions) on Claude when it is wanted (`use_cloud`)
+/// and chosen, else on the local LLM. The local LLM also stands in, with a warning for
+/// the user, when there are no credentials or the API cannot be reached; any other cloud
+/// error is returned as is.
+pub fn with_fallback<T>(
+    cfg: &Config,
+    use_cloud: bool,
+    cloud: impl FnOnce(&CloudClient) -> Result<T>,
+    local: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<String>)> {
+    if !use_cloud || !cfg.cloud.enabled || choice(cfg).is_local() {
+        return Ok((local()?, None));
+    }
+    let warning = match CloudClient::from_config(cfg)? {
+        Some(c) => match cloud(&c) {
+            Ok(v) => return Ok((v, None)),
+            Err(e) if is_unreachable(&e) => format!(
+                "Claude is unreachable ({}); the local model answered instead",
+                e.root_cause()
+            ),
+            Err(e) => return Err(e),
+        },
+        None => "no Anthropic credentials (set ANTHROPIC_API_KEY in .env); the local model \
+                 answered instead"
+            .to_string(),
+    };
+    tracing::warn!("{warning}");
+    Ok((local()?, Some(warning)))
+}
+
+/// Haiku has no server-side refusal fallback; the other current models do.
+fn has_server_fallback(model: &str) -> bool {
+    !model.contains("haiku")
+}
 
 #[derive(Debug, Clone)]
 enum Auth {
@@ -38,6 +171,7 @@ pub struct CloudClient {
     base_url: String,
     auth: Auth,
     log_path: PathBuf,
+    choice_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -65,7 +199,9 @@ pub struct CloudReply {
 /// USD per million tokens: (input, output, 5-minute cache write, cache read).
 pub fn prices(model: &str) -> (f64, f64, f64, f64) {
     let m = model.trim_start_matches("anthropic.");
-    if m.starts_with("claude-opus-5-5") {
+    if m.starts_with("claude-haiku-5") {
+        (0.10, 0.50, 0.125, 0.01)
+    } else if m.starts_with("claude-opus-5-5") {
         (4.0, 20.0, 5.0, 0.20)
     } else if m.starts_with("claude-opus") {
         (5.0, 25.0, 6.25, 0.50)
@@ -83,7 +219,12 @@ pub fn prices(model: &str) -> (f64, f64, f64, f64) {
 }
 
 pub fn cost_usd(model: &str, u: &Usage) -> f64 {
-    let (i, o, w, r) = prices(model);
+    let (mut i, mut o, mut w, mut r) = prices(model);
+    // Haiku 5.5 has a second rate card, 5× the first, for prompts over 100K tokens.
+    let prompt = u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
+    if model.trim_start_matches("anthropic.").starts_with("claude-haiku-5") && prompt > 100_000 {
+        (i, o, w, r) = (i * 5.0, o * 5.0, w * 5.0, r * 5.0);
+    }
     (u.input_tokens as f64 * i
         + u.output_tokens as f64 * o
         + u.cache_creation_input_tokens as f64 * w
@@ -112,9 +253,10 @@ pub fn api_schema(schema: &Value) -> Value {
 }
 
 impl CloudClient {
-    /// `Ok(None)` when cloud calls are disabled or no credentials are available.
+    /// `Ok(None)` when cloud calls are disabled, the local model is chosen, or no
+    /// credentials are available.
     pub fn from_config(cfg: &Config) -> Result<Option<Self>> {
-        if !cfg.cloud.enabled {
+        if !cfg.cloud.enabled || choice(cfg).is_local() {
             return Ok(None);
         }
         let Some(auth) = find_auth() else {
@@ -124,10 +266,6 @@ impl CloudClient {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cfg.cloud.base_url.clone());
-        let log_path = cfg.storage.sessions_dir.parent().map_or_else(
-            || PathBuf::from("cloud-log.jsonl"),
-            |p| p.join("cloud-log.jsonl"),
-        );
         Ok(Some(Self {
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(cfg.cloud.timeout_secs))
@@ -135,8 +273,14 @@ impl CloudClient {
             cfg: cfg.cloud.clone(),
             base_url,
             auth,
-            log_path,
+            log_path: data_dir(cfg).join("cloud-log.jsonl"),
+            choice_path: data_dir(cfg).join("cloud-choice.json"),
         }))
+    }
+
+    /// True when Anthropic credentials are available (whatever the current choice).
+    pub fn has_credentials() -> bool {
+        find_auth().is_some()
     }
 
     /// As `from_config`, but an error explaining what is missing.
@@ -144,13 +288,21 @@ impl CloudClient {
         if !cfg.cloud.enabled {
             bail!("cloud calls are disabled ([cloud] enabled = false)");
         }
+        if choice(cfg).is_local() {
+            bail!("Claude is switched off: the local model is selected (web UI header)");
+        }
         Self::from_config(cfg)?.context(
             "no Anthropic credentials: set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or log in with `ant auth login`)",
         )
     }
 
-    pub fn model(&self) -> &str {
-        &self.cfg.model
+    /// Model and effort for the next call (the saved choice, else the config).
+    pub fn effective(&self) -> Choice {
+        read_choice(&self.choice_path).unwrap_or_else(|| Choice::default_for(&self.cfg))
+    }
+
+    pub fn model(&self) -> String {
+        self.effective().model
     }
 
     pub fn config(&self) -> &CloudConfig {
@@ -160,7 +312,7 @@ impl CloudClient {
     /// Rough cost of a call before making it, for budget checks: full-price input plus a
     /// typical share of `max_tokens` as output (thinking included).
     pub fn estimate_usd(&self, input_chars: usize, max_tokens: u32) -> f64 {
-        let (i, o, _, _) = prices(&self.cfg.model);
+        let (i, o, _, _) = prices(&self.model());
         let input_tokens = input_chars as f64 / 3.5;
         (input_tokens * i + 0.3 * max_tokens as f64 * o) / 1e6
     }
@@ -174,33 +326,67 @@ impl CloudClient {
         schema: &Value,
         max_tokens: u32,
     ) -> Result<CloudReply> {
-        let body = json!({
-            "model": self.cfg.model,
+        let messages = [json!({"role": "user", "content": user})];
+        self.exchange(purpose, system, &messages, Some(schema), max_tokens)
+    }
+
+    /// A conversation answered in plain text (`value` is the answer as a JSON string).
+    /// `messages` alternate user / assistant and end with the user's turn.
+    pub fn chat(
+        &self,
+        purpose: &str,
+        system: &str,
+        messages: &[Value],
+        max_tokens: u32,
+    ) -> Result<CloudReply> {
+        self.exchange(purpose, system, messages, None, max_tokens)
+    }
+
+    /// One request: JSON matching `schema` when given, else plain text.
+    fn exchange(
+        &self,
+        purpose: &str,
+        system: &str,
+        messages: &[Value],
+        schema: Option<&Value>,
+        max_tokens: u32,
+    ) -> Result<CloudReply> {
+        let choice = self.effective();
+        if choice.is_local() {
+            bail!("Claude is switched off: the local model is selected");
+        }
+        let mut output_config = json!({"effort": choice.effort});
+        if let Some(schema) = schema {
+            output_config["format"] = json!({"type": "json_schema", "schema": api_schema(schema)});
+        }
+        let mut body = json!({
+            "model": choice.model,
             "max_tokens": max_tokens,
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": user}],
-            "output_config": {
-                "effort": self.cfg.effort,
-                "format": {"type": "json_schema", "schema": api_schema(schema)},
-            },
-            "fallbacks": "default",
+            "messages": messages,
+            "output_config": output_config,
         });
+        let fallback = has_server_fallback(&choice.model);
+        if fallback {
+            body["fallbacks"] = json!("default");
+        }
         let request_json = body.to_string();
-        let result = self.send(&body);
+        let result = self.send(&body, fallback);
         let (status_ok, resp_text, parsed) = match result {
             Ok((ok, text)) => {
                 let v: Option<Value> = serde_json::from_str(&text).ok();
                 (ok, text, v)
             }
             Err(e) => {
-                self.log(purpose, &request_json, None, None, Some(&format!("{e:#}")));
+                self.log(purpose, &choice.model, &request_json, None, None, Some(&format!("{e:#}")));
                 return Err(e);
             }
         };
         let v = parsed.unwrap_or(Value::Null);
         let usage: Usage = serde_json::from_value(v["usage"].clone()).unwrap_or_default();
-        let model = v["model"].as_str().unwrap_or(&self.cfg.model).to_string();
+        let model = v["model"].as_str().unwrap_or(&choice.model).to_string();
         let cost = cost_usd(&model, &usage);
+        PROCESS_SPEND.fetch_add((cost * 1e6).round() as u64, Ordering::Relaxed);
         let outcome = (|| -> Result<CloudReply> {
             if !status_ok {
                 bail!(
@@ -228,7 +414,11 @@ impl CloudClient {
                         .collect()
                 })
                 .unwrap_or_default();
-            let value = parse_json_object(&text).context("Claude's answer is not JSON")?;
+            let value = match schema {
+                Some(_) => parse_json_object(&text).context("Claude's answer is not JSON")?,
+                None if text.trim().is_empty() => bail!("Claude's answer is empty"),
+                None => Value::String(text.trim().to_string()),
+            };
             Ok(CloudReply {
                 value,
                 model: model.clone(),
@@ -241,16 +431,18 @@ impl CloudClient {
         match &outcome {
             Ok(r) => self.log(
                 purpose,
+                &model,
                 &request_json,
                 Some(&r.response_text),
-                Some((&model, &usage, cost)),
+                Some((&usage, cost)),
                 None,
             ),
             Err(e) => self.log(
                 purpose,
+                &model,
                 &request_json,
                 Some(&resp_text),
-                Some((&model, &usage, cost)),
+                Some((&usage, cost)),
                 Some(&format!("{e:#}")),
             ),
         }
@@ -258,9 +450,9 @@ impl CloudClient {
     }
 
     /// POST /v1/messages; returns (HTTP success, body). Retries 429/5xx twice.
-    fn send(&self, body: &Value) -> Result<(bool, String)> {
+    fn send(&self, body: &Value, fallback: bool) -> Result<(bool, String)> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let mut betas = vec![FALLBACK_BETA];
+        let mut betas = if fallback { vec![FALLBACK_BETA] } else { vec![] };
         let mut attempt = 0;
         loop {
             let mut req = self
@@ -277,8 +469,10 @@ impl CloudClient {
                     req.bearer_auth(t)
                 }
             };
+            if !betas.is_empty() {
+                req = req.header("anthropic-beta", betas.join(","));
+            }
             let resp = req
-                .header("anthropic-beta", betas.join(","))
                 .body(body.to_string())
                 .send()
                 .with_context(|| format!("calling {url}"))?;
@@ -297,24 +491,25 @@ impl CloudClient {
     fn log(
         &self,
         purpose: &str,
+        model: &str,
         request: &str,
         response: Option<&str>,
-        usage: Option<(&str, &Usage, f64)>,
+        usage: Option<(&Usage, f64)>,
         error: Option<&str>,
     ) {
         let entry = json!({
             "at": now_rfc3339(),
             "purpose": purpose,
-            "model": usage.map(|u| u.0).unwrap_or(&self.cfg.model),
+            "model": model,
             "request": serde_json::from_str::<Value>(request).unwrap_or(Value::Null),
             "response": response,
             "usage": usage.map(|u| json!({
-                "input_tokens": u.1.input_tokens,
-                "output_tokens": u.1.output_tokens,
-                "cache_read_input_tokens": u.1.cache_read_input_tokens,
-                "cache_creation_input_tokens": u.1.cache_creation_input_tokens,
+                "input_tokens": u.0.input_tokens,
+                "output_tokens": u.0.output_tokens,
+                "cache_read_input_tokens": u.0.cache_read_input_tokens,
+                "cache_creation_input_tokens": u.0.cache_creation_input_tokens,
             })),
-            "cost_usd": usage.map(|u| u.2).unwrap_or(0.0),
+            "cost_usd": usage.map(|u| u.1).unwrap_or(0.0),
             "error": error,
         });
         let write = || -> Result<()> {
@@ -355,7 +550,7 @@ impl JsonModel for CloudClient {
     }
 
     fn describe(&self) -> String {
-        format!("{} via {}", self.cfg.model, self.base_url)
+        format!("{} via {}", self.model(), self.base_url)
     }
 
     fn max_input_chars(&self) -> usize {
@@ -373,15 +568,41 @@ pub fn session_call(
     schema: &Value,
     max_tokens: u32,
 ) -> Result<CloudReply> {
+    let messages = [json!({"role": "user", "content": user})];
+    session_exchange(client, store, purpose, system, &messages, Some(schema), max_tokens)
+}
+
+/// `CloudClient::chat` as a session call (budget check, logged in the session).
+pub fn session_chat(
+    client: &CloudClient,
+    store: &Store,
+    purpose: &str,
+    system: &str,
+    messages: &[Value],
+    max_tokens: u32,
+) -> Result<CloudReply> {
+    session_exchange(client, store, purpose, system, messages, None, max_tokens)
+}
+
+fn session_exchange(
+    client: &CloudClient,
+    store: &Store,
+    purpose: &str,
+    system: &str,
+    messages: &[Value],
+    schema: Option<&Value>,
+    max_tokens: u32,
+) -> Result<CloudReply> {
     let (spent, _) = store.cloud_spend(None)?;
-    let estimate = client.estimate_usd(system.len() + user.len(), max_tokens);
+    let input_chars = system.len() + messages.iter().map(|m| m.to_string().len()).sum::<usize>();
+    let estimate = client.estimate_usd(input_chars, max_tokens);
     let budget = client.cfg.session_budget_usd;
     if spent + estimate > budget {
         bail!(
             "session cloud budget reached: ${spent:.3} spent, next call ~${estimate:.3}, budget ${budget:.2} ([cloud] session_budget_usd)"
         );
     }
-    let result = client.call(purpose, system, user, schema, max_tokens);
+    let result = client.exchange(purpose, system, messages, schema, max_tokens);
     let row = match &result {
         Ok(r) => CloudCallRow {
             at: now_rfc3339(),
@@ -400,8 +621,8 @@ pub fn session_call(
         Err(e) => CloudCallRow {
             at: now_rfc3339(),
             purpose: purpose.into(),
-            model: client.cfg.model.clone(),
-            request_json: json!({"system": system, "user": user}).to_string(),
+            model: client.model(),
+            request_json: json!({"system": system, "messages": messages}).to_string(),
             ok: false,
             error: Some(format!("{e:#}")),
             ..Default::default()
@@ -493,6 +714,7 @@ pub(crate) mod tests {
             base_url: url.into(),
             auth: Auth::ApiKey("test-key".into()),
             log_path: dir.join("cloud-log.jsonl"),
+            choice_path: dir.join("cloud-choice.json"),
         }
     }
 
@@ -544,5 +766,51 @@ pub(crate) mod tests {
         c.cfg.session_budget_usd = 0.0;
         let e = session_call(&c, &store, "t", "s", "u", &schema, 100).unwrap_err();
         assert!(e.to_string().contains("budget"));
+    }
+
+    #[test]
+    fn choice_sets_model_and_effort_and_haiku_has_no_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = mock_api(vec![reply("Plain answer.")]);
+        let c = client_for(&url, dir.path());
+        let choice = dir.path().join("cloud-choice.json");
+        std::fs::write(
+            &choice,
+            r#"{"provider": "claude", "model": "claude-haiku-5-5", "effort": "low"}"#,
+        )
+        .unwrap();
+        let msgs = [json!({"role": "user", "content": "why?"})];
+        let r = c.chat("ask", "SYSTEM", &msgs, 1000).unwrap();
+        assert_eq!(r.value, "Plain answer.");
+        let req = &seen.lock().unwrap()[0];
+        assert_eq!(req["model"], "claude-haiku-5-5");
+        assert_eq!(req["output_config"]["effort"], "low");
+        assert!(req["output_config"].get("format").is_none());
+        assert!(req.get("fallbacks").is_none());
+        assert!(!req["_headers"].to_string().contains("server-side-fallback"));
+        std::fs::write(
+            &choice,
+            r#"{"provider": "local", "model": "claude-haiku-5-5", "effort": "low"}"#,
+        )
+        .unwrap();
+        assert!(c.chat("ask", "SYSTEM", &msgs, 1000).is_err());
+    }
+
+    #[test]
+    fn haiku_long_prompts_cost_more_and_offline_is_unreachable() {
+        let short = Usage {
+            input_tokens: 100_000,
+            ..Default::default()
+        };
+        let long = Usage {
+            input_tokens: 200_000,
+            ..Default::default()
+        };
+        assert!((cost_usd("claude-haiku-5-5", &short) - 0.01).abs() < 1e-9);
+        assert!((cost_usd("claude-haiku-5-5", &long) - 0.1).abs() < 1e-9);
+        let dir = tempfile::tempdir().unwrap();
+        let c = client_for("http://127.0.0.1:1", dir.path());
+        let e = c.call("t", "s", "u", &json!({"type": "object"}), 10).unwrap_err();
+        assert!(is_unreachable(&e), "{e:#}");
     }
 }

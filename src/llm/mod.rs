@@ -54,6 +54,19 @@ impl LlamaClient {
         })
     }
 
+    /// Start llama-server if needed and connect; an error naming the URL when it is down.
+    pub fn connect(cfg: &LlmConfig) -> Result<Self> {
+        crate::model_servers::ensure_llm()?;
+        let c = Self::new(cfg)?;
+        if !c.healthy() {
+            bail!(
+                "llama-server is not reachable at {}; start it with scripts/start-servers.sh",
+                cfg.url
+            );
+        }
+        Ok(c)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.cfg.url.trim_end_matches('/'))
     }
@@ -97,6 +110,10 @@ impl LlamaClient {
         schema: &Value,
         max_tokens: u32,
     ) -> Result<Completion> {
+        crate::model_servers::ensure_llm()?;
+        crate::model_servers::touch_activity();
+        // A settings restart from the web UI waits until this request is done.
+        let _in_flight = crate::model_servers::request();
         let body = json!({
             "messages": [
                 {"role": "system", "content": system},
@@ -135,6 +152,7 @@ impl LlamaClient {
             .unwrap_or("")
             .to_string();
         let timings = serde_json::from_value(v["timings"].clone()).unwrap_or_default();
+        crate::model_servers::touch_activity();
         Ok(Completion {
             content,
             finish_reason,

@@ -40,6 +40,7 @@ impl EmbedClient {
 
     /// Connect, or explain how to start the server.
     pub fn connect(cfg: &EmbedConfig) -> Result<Self> {
+        crate::model_servers::ensure_embed()?;
         let c = Self::new(cfg)?;
         if !c.healthy() {
             bail!(
@@ -68,8 +69,10 @@ impl EmbedClient {
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        crate::model_servers::ensure_embed()?;
         let mut out = Vec::with_capacity(texts.len());
         for batch in texts.chunks(BATCH) {
+            crate::model_servers::touch_activity();
             let resp = self
                 .http
                 .post(self.url("/v1/embeddings"))

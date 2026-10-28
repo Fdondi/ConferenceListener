@@ -627,7 +627,7 @@ impl SpeakerNames {
         }
     }
 
-    fn listing(&self) -> String {
+    pub fn listing(&self) -> String {
         if self.names.is_empty() {
             return String::new();
         }

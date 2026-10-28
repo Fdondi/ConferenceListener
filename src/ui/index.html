@@ -42,6 +42,8 @@ header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.01e
 header h1 .ver { color: var(--muted); font-size: 13px; font-weight: 400; margin-left: 6px; }
 header select { max-width: 340px; }
 .status { display: flex; gap: 14px; margin-left: auto; color: var(--muted); font-size: 13px; align-items: center; }
+.status .picker { display: inline-flex; align-items: center; gap: 4px; }
+.status select { width: auto; padding: 3px 6px; font-size: 13px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-right: 5px; }
 .dot.on { background: var(--ok); }
 .onair { display: none; align-items: center; gap: 8px; color: var(--live); font-weight: 600; }
@@ -137,6 +139,9 @@ textarea { min-height: 64px; resize: vertical; }
 .toolbar input[type=text] { width: 220px; }
 ol.plain { padding-left: 22px; margin: 6px 0; }
 ol.plain li { margin: 4px 0; }
+.qa { border-top: 1px solid var(--line); padding: 10px 0; }
+.qa .q { font-weight: 600; }
+.qa .a { white-space: pre-wrap; margin: 4px 0; }
 </style>
 </head>
 <body>
@@ -147,9 +152,14 @@ ol.plain li { margin: 4px 0; }
     <span class="meter" title="Microphone level"><i id="level"></i></span></span>
   <div class="status">
     <span id="spend" class="small"></span>
-    <span><span class="dot" id="dLlm"></span>Local LLM</span>
+    <span class="picker"><span class="dot" id="dLlm"></span>Local LLM
+      <select id="ctxSel" aria-label="Local LLM context"></select>
+      <select id="kvSel" aria-label="Local LLM KV cache type"></select>
+      <span id="llmNote" class="small"></span></span>
     <span><span class="dot" id="dEmb"></span>Embeddings</span>
-    <span><span class="dot" id="dCloud"></span>Claude</span>
+    <span class="picker"><span class="dot" id="dCloud"></span>
+      <select id="modelSel" aria-label="Model for the final pass, questions and escalations"></select>
+      <select id="effortSel" aria-label="Effort" title="How hard Claude thinks: more effort, better answers, higher cost"></select></span>
   </div>
 </header>
 <nav role="tablist">
@@ -260,8 +270,19 @@ ol.plain li { margin: 4px 0; }
     <span class="error" id="aWait"></span>
     <span class="error" id="aErr"></span>
   </div>
+  <p class="rules unclear" id="aWarn" hidden></p>
   <div class="panel" id="finalPanel"></div>
-  <label class="field"><span>My notes (typed from memory — the final pass reconciles them with the transcript and does not over-trust them)</span>
+  <div class="panel" id="qaPanel" style="margin-top:20px" hidden>
+    <h2>Ask about this talk</h2>
+    <p class="muted small">Answers come from the whole transcript (with the local model: from the parts that match your words). When the conversation turned up something the report should say, press “Finalize conversation” to update it.</p>
+    <div id="qaList"></div>
+    <label class="field"><span>Your question (Ctrl+Enter to ask)</span>
+      <textarea id="qaInput" rows="2" placeholder="What did they mean by …? I think the report is missing …"></textarea></label>
+    <div class="row"><button class="btn primary" id="qaAsk">Ask</button>
+      <button class="btn" id="qaFinalize" hidden>Finalize conversation</button>
+      <span class="error" id="qaErr"></span></div>
+  </div>
+  <label class="field" style="margin-top:20px"><span>My notes (typed from memory — the final pass reconciles them with the transcript and does not over-trust them)</span>
     <textarea id="aNotes" rows="4" placeholder="Anything you jotted down during the talk…"></textarea></label>
   <div class="cols wide-left">
     <div>
@@ -329,6 +350,9 @@ async function pollStatus() {
     $("dLlm").classList.toggle("on", st.llm);
     $("dEmb").classList.toggle("on", st.embed);
     $("dCloud").classList.toggle("on", st.cloud);
+    renderPicker(st);
+    renderLlmPicker(st);
+    updateSpend();
     const lv = st.live;
     $("onair").classList.toggle("on", lv.running);
     $("lStop").disabled = !lv.running;
@@ -342,6 +366,84 @@ async function pollStatus() {
     updateWaitNote();
     updatePauseBtn();
   } catch (e) { /* server restarting */ }
+}
+
+// Model picker: the local model, or Claude Haiku / Sonnet / Opus at an effort level.
+// The server applies it from the next call (also inside a running session).
+function renderPicker(st) {
+  const m = $("modelSel"), e = $("effortSel"), c = st.choice;
+  if (!m.options.length) {
+    m.innerHTML = `<option value="local">Local model</option>` + st.models.map((x) => `<option value="${esc(x.id)}">${esc(x.label)}</option>`).join("");
+    e.innerHTML = st.efforts.map((x) => `<option value="${esc(x)}">${esc(x)} effort</option>`).join("");
+  }
+  if (![...m.options].some((o) => o.value === c.model)) m.insertAdjacentHTML("beforeend", `<option value="${esc(c.model)}">${esc(c.model)}</option>`);
+  if (document.activeElement !== m) m.value = c.provider === "local" ? "local" : c.model;
+  if (document.activeElement !== e) e.value = c.effort;
+  e.hidden = c.provider === "local";
+  m.title = st.cloud_credentials ? "Model for the final pass, questions and escalations"
+    : "No Anthropic credentials (set ANTHROPIC_API_KEY in .env): the local model answers";
+}
+async function saveChoice() {
+  const m = $("modelSel").value, c = S.status.choice;
+  const choice = m === "local" ? { provider: "local", model: c.model, effort: $("effortSel").value }
+    : { provider: "claude", model: m, effort: $("effortSel").value };
+  try { await api("/api/choice", choice); } catch (e) { alert(e.message); }
+  document.activeElement.blur();
+  await pollStatus();
+}
+$("modelSel").onchange = saveChoice;
+$("effortSel").onchange = saveChoice;
+
+// Local LLM settings: total context (split across the server's slots) and KV cache type.
+// A server tl started restarts with them when idle (a few seconds, prompt caches lost).
+const CTX_SIZES = [12288, 16384, 24576, 32768];
+const KV_LABELS = { f16: "KV f16", q8_0: "KV q8 (½ memory)", q4_0: "KV q4 (¼ memory)" };
+function fillSelect(sel, opts, value) {
+  if (document.activeElement === sel) return;
+  const html = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
+  if (sel.dataset.opts !== html) { sel.innerHTML = html; sel.dataset.opts = html; }
+  sel.value = String(value);
+}
+function renderLlmPicker(st) {
+  const ls = st.llm_server; if (!ls || S.llmSaving) return;
+  const s = ls.settings;
+  if (st.llm) S.llmMsg = "";  // up: running with them, or pending (shown below)
+  const sizes = CTX_SIZES.includes(s.ctx_size) ? CTX_SIZES : [...CTX_SIZES, s.ctx_size].sort((a, b) => a - b);
+  fillSelect($("ctxSel"), sizes.map((n) => [n, `${+(n / 1024).toFixed(1)}k ctx`]), s.ctx_size);
+  const kvs = Object.keys(KV_LABELS).includes(s.kv_cache) ? Object.keys(KV_LABELS) : [...Object.keys(KV_LABELS), s.kv_cache];
+  fillSelect($("kvSel"), kvs.map((k) => [k, KV_LABELS[k] || `KV ${k}`]), s.kv_cache);
+  $("ctxSel").title = `Context of the local LLM: ${s.ctx_size} tokens over ${s.parallel} slots, ${Math.floor(s.ctx_size / s.parallel)} each`;
+  $("kvSel").title = "KV cache type: q8 halves its memory with negligible quality loss, q4 quarters it with some";
+  $("llmNote").textContent = ls.pending ? "restart pending" : (S.llmMsg || "");
+}
+async function saveLlm() {
+  const s = S.status.llm_server.settings;
+  const body = { ctx_size: +$("ctxSel").value, parallel: s.parallel, kv_cache: $("kvSel").value };
+  S.llmSaving = true; S.llmMsg = "";
+  $("ctxSel").disabled = $("kvSel").disabled = true;
+  $("llmNote").textContent = "applying…";
+  try {
+    const r = await api("/api/llm-server", body);
+    // Restarted / already current needs no note; pending shows from the status.
+    if (r.status === "not_running") S.llmMsg = "applies at next start";
+    if (r.status === "external") alert(r.message);
+  } catch (e) { alert(e.message); }
+  S.llmSaving = false;
+  $("ctxSel").disabled = $("kvSel").disabled = false;
+  document.activeElement.blur();
+  await pollStatus();
+}
+$("ctxSel").onchange = saveLlm;
+$("kvSel").onchange = saveLlm;
+// What Claude cost: this talk (all its calls, kept in the session) and everything since
+// `tl` started.
+function updateSpend() {
+  const parts = [];
+  const talk = S.data && S.data.cloud;
+  if (talk && (talk.calls || talk.spent)) parts.push(`this talk $${talk.spent.toFixed(3)} of $${(S.status?.budget_usd || 0).toFixed(2)}`);
+  const all = S.status ? S.status.spent_process_usd : 0;
+  if (all) parts.push(`since start $${all.toFixed(3)}`);
+  $("spend").textContent = parts.length ? "Claude: " + parts.join(" · ") : "";
 }
 
 // ---- sessions ---------------------------------------------------------------------
@@ -363,6 +465,7 @@ $("sessionSel").onchange = (e) => openSession(e.target.value);
 async function openSession(id) {
   if (!id) return;
   S.id = id; S.lastSeg = 0; S.data = null;
+  showWarning("");
   $("liveTranscript").innerHTML = "";
   $("exportMd").href = "/api/report.md?id=" + encodeURIComponent(id);
   await refresh();
@@ -375,12 +478,11 @@ async function refresh() {
   const d = await api(`/api/session?id=${encodeURIComponent(S.id)}` + (first ? "" : `&seg=${S.lastSeg}`));
   if (first) { S.data = d; } else {
     S.data.segments.push(...d.segments);
-    for (const k of ["speakers", "items", "windows", "marks", "labels", "summary", "final", "notes", "debrief", "cloud", "meta"]) S.data[k] = d[k];
+    for (const k of ["speakers", "items", "windows", "marks", "labels", "summary", "final", "notes", "debrief", "qa", "cloud", "meta"]) S.data[k] = d[k];
   }
   if (d.segments.length) S.lastSeg = d.segments[d.segments.length - 1].id;
   renderDuring(d.segments, first);
-  const budget = S.status ? S.status.budget_usd : 0;
-  $("spend").textContent = S.data.cloud.calls ? `Claude $${S.data.cloud.spent.toFixed(3)} of $${budget.toFixed(2)}` : "";
+  updateSpend();
 }
 
 // ---- speakers ---------------------------------------------------------------------
@@ -561,6 +663,7 @@ function renderAfter(force) {
   $("finalPanel").innerHTML = f ? `
     <h2>Final report</h2><p>${esc(f.summary)}</p>
     ${f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)} ${(k.item_ids || []).map((id) => byItem.get(id)).filter(Boolean).map((i) => `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>`).join(" ")}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : ""}
+    ${f.explanations?.length ? `<h3>Explained</h3><ul>${f.explanations.map((e) => `<li><b>${esc(e.topic)}:</b> ${esc(e.text)}</li>`).join("")}</ul>` : ""}
     ${(f.keep_quotes || []).length ? `<h3>Quotes</h3>${f.keep_quotes.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<blockquote>${esc(i.text)}<footer>${esc(name(i.slot) || "?")} · <a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a></footer></blockquote>`).join("")}` : ""}
     ${(f.keep_questions || []).length ? `<h3>Questions</h3><ul>${f.keep_questions.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<li>${esc(i.text)}</li>`).join("")}</ul>` : ""}
     ${f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
@@ -571,6 +674,7 @@ function renderAfter(force) {
     ${d.summary ? `<h3>Curated summary so far</h3><p>${esc(d.summary)}</p>` : ""}`;
   $("aNotes").value = d.notes || "";
   updateFinalizeBtn();
+  renderQa();
   const ranked = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
     .sort((a, b) => b.rel.for_me - a.rel.for_me);
   const forme = dedupeQuotes(ranked).slice(0, 15);
@@ -635,13 +739,55 @@ function updateFinalizeBtn() {
   b.classList.toggle("live", empty);
 }
 $("aNotes").addEventListener("input", updateFinalizeBtn);
+// When the local model stood in for Claude (offline, no credentials), say so.
+function showWarning(w) { $("aWarn").hidden = !w; $("aWarn").textContent = w ? "Note: " + w + "." : ""; }
+async function runFinalize(b, busyText) {
+  b.disabled = true; $("aErr").textContent = ""; $("qaErr").textContent = "";
+  b.textContent = busyText;
+  try {
+    const r = await api("/api/finalize", { id: S.id, notes: $("aNotes").value });
+    showWarning(r.warning);
+    await pollStatus(); await refresh(); renderAfter();
+  } catch (e) { (b === $("aFinalize") ? $("aErr") : $("qaErr")).textContent = e.message; }
+  b.disabled = false;
+}
 $("aFinalize").onclick = async () => {
-  const b = $("aFinalize"); b.disabled = true; $("aErr").textContent = "";
   const live = S.status?.live?.running && S.status?.live?.session_id === S.id;
-  b.textContent = live ? "Stopping…" : "Reconciling…";
-  try { await api("/api/finalize", { id: S.id, notes: $("aNotes").value }); await pollStatus(); await refresh(); renderAfter(); }
-  catch (e) { $("aErr").textContent = e.message; }
-  b.disabled = false; updateFinalizeBtn();
+  await runFinalize($("aFinalize"), live ? "Stopping…" : "Reconciling…");
+  updateFinalizeBtn();
+};
+// ---- follow-up questions, under the final report ------------------------------------
+const secs = (t) => t.split(":").reduce((a, x) => a * 60 + Number(x), 0);
+/** Escaped text with [mm:ss] / [h:mm:ss] turned into links into the transcript. */
+const withTimes = (s) => esc(s).replace(/\[((?:\d+:)?\d{1,2}:\d{2})\]/g, (m, t) => `<a href="#" data-t="${secs(t)}">[${t}]</a>`);
+function renderQa() {
+  const d = S.data, f = d.final;
+  $("qaPanel").hidden = !f;
+  if (!f) return;
+  const qa = d.qa || [];
+  $("qaList").innerHTML = qa.map((t) => `<div class="qa"><div class="q">${esc(t.question)}</div>
+    <div class="a">${withTimes(t.answer)}</div><div class="muted small">${esc(t.model)}</div></div>`).join("");
+  const b = $("qaFinalize");
+  b.hidden = qa.length <= (f.qa_turns || 0);
+  if (!b.disabled) b.textContent = "Finalize conversation";
+}
+$("qaAsk").onclick = async () => {
+  const q = $("qaInput").value.trim();
+  if (!q || !S.id) return;
+  const b = $("qaAsk"); b.disabled = true; b.textContent = "Thinking…"; $("qaErr").textContent = "";
+  try {
+    const r = await api("/api/ask", { id: S.id, question: q });
+    $("qaInput").value = "";
+    showWarning(r.warning);
+    await pollStatus(); await refresh(); renderAfter();
+  } catch (e) { $("qaErr").textContent = e.message; }
+  b.disabled = false; b.textContent = "Ask";
+};
+$("qaInput").onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("qaAsk").click(); };
+// Fold the conversation into the report: corrections, and what needed explaining.
+$("qaFinalize").onclick = async () => {
+  await runFinalize($("qaFinalize"), "Updating the report…");
+  renderQa();
 };
 $("aNotes").addEventListener("blur", () => api("/api/notes", { id: S.id, notes: $("aNotes").value }).catch(() => {}));
 

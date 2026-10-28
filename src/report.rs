@@ -155,6 +155,18 @@ pub fn render(store: &Store) -> Result<String> {
             }
             writeln!(md)?;
         }
+        if let Some(es) = f["explanations"].as_array().filter(|a| !a.is_empty()) {
+            writeln!(md, "**Explained**\n")?;
+            for e in es {
+                writeln!(
+                    md,
+                    "- **{}:** {}",
+                    e["topic"].as_str().unwrap_or(""),
+                    e["text"].as_str().unwrap_or("")
+                )?;
+            }
+            writeln!(md)?;
+        }
         let kept = |key: &str| -> Vec<&ItemRow> {
             f[key]
                 .as_array()
@@ -420,6 +432,17 @@ pub fn render(store: &Store) -> Result<String> {
     if !notes.trim().is_empty() {
         writeln!(md, "## My notes\n")?;
         writeln!(md, "{}\n", notes.trim())?;
+    }
+
+    // Follow-up questions asked after the talk, with the answers.
+    let qa = store.qa()?;
+    if !qa.is_empty() {
+        writeln!(md, "## Questions after the talk\n")?;
+        for t in &qa {
+            writeln!(md, "**Q:** {}\n", t.question.trim())?;
+            writeln!(md, "{}\n", t.answer.trim())?;
+            writeln!(md, "_— {}_\n", t.model)?;
+        }
     }
 
     // Transcript: consecutive segments of one speaker form a paragraph. In a resumed

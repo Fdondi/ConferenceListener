@@ -49,7 +49,7 @@ impl App {
         Ok(a.as_ref().unwrap().clone())
     }
 
-    /// Drop the cached analyzer so the next use loads the new profile.
+    /// Drop the cached analyzer so the next use loads the new profile (or model choice).
     fn profile_changed(&self) {
         *self.analyzer.lock().unwrap() = None;
     }
@@ -221,8 +221,22 @@ fn route(
                 "live": app.live.snapshot(),
                 "llm": llm,
                 "embed": embed,
+                // Claude usable now: credentials, and not switched to the local model.
                 "cloud": cloud,
-                "cloud_model": app.cfg.cloud.model,
+                "cloud_credentials": app.cfg.cloud.enabled
+                    && crate::cloud::CloudClient::has_credentials(),
+                "choice": crate::cloud::choice(&app.cfg),
+                "models": crate::cloud::MODELS
+                    .iter()
+                    .map(|(id, label)| json!({"id": id, "label": label}))
+                    .collect::<Vec<_>>(),
+                "efforts": crate::cloud::EFFORTS,
+                "llm_server": {
+                    "settings": crate::model_servers::llm_settings(&app.cfg),
+                    // Restart still due: the server tl started runs with older settings.
+                    "pending": crate::model_servers::llm_settings_pending(&app.cfg),
+                },
+                "spent_process_usd": crate::cloud::process_spend_usd(),
                 "budget_usd": app.cfg.cloud.session_budget_usd,
                 "hit_score": app.cfg.profile.hit_score,
                 "profile": profile.map(|p| json!({"name": p.name, "themes": p.themes.len()})),
@@ -276,7 +290,7 @@ fn route(
             let a = app.analyzer()?;
             let esc = a
                 .escalator()
-                .context("cloud is not configured (set ANTHROPIC_API_KEY)")?;
+                .context("Claude is not available: set ANTHROPIC_API_KEY, or pick a Claude model in the header")?;
             let ids = esc.escalate_item(
                 &store,
                 body["item"].as_i64().context("missing item")?,
@@ -290,7 +304,7 @@ fn route(
             let a = app.analyzer()?;
             let esc = a
                 .escalator()
-                .context("cloud is not configured (set ANTHROPIC_API_KEY)")?;
+                .context("Claude is not available: set ANTHROPIC_API_KEY, or pick a Claude model in the header")?;
             let snap = app.live.snapshot();
             let at = body["t"]
                 .as_f64()
@@ -303,7 +317,7 @@ fn route(
             let a = app.analyzer()?;
             let esc = a
                 .escalator()
-                .context("cloud is not configured (set ANTHROPIC_API_KEY)")?;
+                .context("Claude is not available: set ANTHROPIC_API_KEY, or pick a Claude model in the header")?;
             let d = esc.debrief(&store)?;
             let path = app.session_path(s(body, "id")?)?.with_extension("md");
             std::fs::write(path, report::render(&store)?)?;
@@ -334,6 +348,39 @@ fn route(
             let path = app.session_path(id)?;
             crate::finalize::finalize(&app.cfg, &path, notes.as_deref(), true)
         }
+        // A follow-up question about the talk (After tab, under the final report).
+        // Finalizing again folds the conversation into the report.
+        (Method::Post, "/api/ask") => {
+            let path = app.session_path(s(body, "id")?)?;
+            crate::ask::ask(&app.cfg, &path, s(body, "question")?, true)
+        }
+        // The header's model picker: Claude Haiku / Sonnet / Opus and effort, or the
+        // local LLM. Applies from the next call, also inside a running session.
+        (Method::Post, "/api/choice") => {
+            let c: crate::cloud::Choice =
+                serde_json::from_value(body.clone()).context("provider, model, effort")?;
+            crate::cloud::set_choice(&app.cfg, &c)?;
+            // The cached analyzer decided at creation whether it has a cloud client.
+            app.profile_changed();
+            Ok(json!({"choice": c}))
+        }
+        // The header's local LLM settings: context and KV cache type. A server tl started
+        // restarts with them now if idle, else before its next request.
+        (Method::Post, "/api/llm-server") => {
+            let mut s = crate::model_servers::llm_settings(&app.cfg);
+            let num = |k: &str| body[k].as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+            if let Some(n) = num("ctx_size") {
+                s.ctx_size = n;
+            }
+            if let Some(n) = num("parallel") {
+                s.parallel = n;
+            }
+            if let Some(k) = body["kv_cache"].as_str() {
+                s.kv_cache = k.to_string();
+            }
+            let applied = crate::model_servers::set_llm_settings(&app.cfg, &s)?;
+            Ok(json!({"settings": s, "status": applied.code(), "message": applied.message()}))
+        }
         // Manually run the digest now, on whatever windows are waiting (the During
         // tab's "Digest now" button). Returns how many spans were digested.
         (Method::Post, "/api/digest") => {
@@ -348,6 +395,7 @@ fn route(
             }
             let prime: Option<Prime> =
                 serde_json::from_value(store.session()?.event_meta).ok();
+            crate::model_servers::ensure_for_work()?;
             let analyzer = Analyzer::new(&app.cfg, true, true, prime)?;
             if analyzer.llm.is_none() {
                 bail!("llama-server not reachable at {}", app.cfg.llm.url);
@@ -411,6 +459,9 @@ fn route(
                 let c = crate::cloud::CloudClient::require(&app.cfg)?;
                 prime::prime(&app.cfg, &c, &req)?
             } else {
+                if !req.urls.is_empty() {
+                    crate::model_servers::ensure_llm()?;
+                }
                 let c = crate::llm::LlamaClient::new(&app.cfg.llm)?;
                 if !c.healthy() && !req.urls.is_empty() {
                     bail!("llama-server is not running (scripts/start-servers.sh)");
@@ -504,6 +555,9 @@ fn route(
             let answers: crate::profile::InterviewAnswers =
                 serde_json::from_value(body.clone()).context("interview answers")?;
             let llm = if body["expand"].as_bool().unwrap_or(true) {
+                if let Err(e) = crate::model_servers::ensure_llm() {
+                    tracing::warn!("llama-server: {e:#}");
+                }
                 let c = crate::llm::LlamaClient::new(&app.cfg.llm)?;
                 c.healthy().then_some(c)
             } else {
@@ -615,6 +669,7 @@ fn session_json(app: &App, id: &str, after_seg: Option<i64>) -> Result<Value> {
         "final": store.final_report()?,
         "notes": store.manual_notes()?,
         "debrief": store.debrief()?,
+        "qa": store.qa()?,
         "cloud": {"spent": spent, "calls": store.cloud_calls()?.len()},
     }))
 }

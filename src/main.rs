@@ -119,6 +119,15 @@ enum Cmd {
         #[arg(long)]
         no_cloud: bool,
     },
+    /// Ask a follow-up question about a session (Claude reads the whole transcript; the
+    /// local LLM the parts that match). `tl finalize` again folds the answers in.
+    Ask {
+        db: PathBuf,
+        question: Vec<String>,
+        /// Answer with the local LLM.
+        #[arg(long)]
+        no_cloud: bool,
+    },
     /// Score a session's items against the current profile (after `tl profile add`).
     Relevance { db: PathBuf },
     /// Prepare a session from the event page(s): speakers, recording rules, shortlist.
@@ -318,6 +327,9 @@ enum EvalCmd {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--model-server-watchdog") {
+        return talk_listener::model_servers::watchdog();
+    }
     // Load ./.env (if present) before anything reads the environment
     // (RUST_LOG, ANTHROPIC_API_KEY, …). Never overrides existing vars.
     let _ = dotenvy::dotenv();
@@ -342,6 +354,7 @@ fn main() -> Result<()> {
     if let Some(u) = cli.llm_url {
         cfg.llm.url = u;
     }
+    talk_listener::model_servers::install(&cfg);
 
     match cli.cmd {
         Cmd::Process {
@@ -519,6 +532,7 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Extract { db } => {
+            talk_listener::model_servers::ensure_for_work()?;
             let mut store = Store::open(&db)?;
             let prime: Option<Prime> = serde_json::from_value(store.session()?.event_meta).ok();
             let analyzer = Analyzer::new(&cfg, true, true, prime)?;
@@ -559,9 +573,28 @@ fn main() -> Result<()> {
             };
             let f = finalize::finalize(&cfg, &db, notes.as_deref(), !no_cloud)?;
             println!("\n{}\n", f["summary"].as_str().unwrap_or(""));
-            println!("final report written: {}", db.with_extension("md").display());
+            if let Some(w) = f["warning"].as_str() {
+                println!("warning: {w}");
+            }
+            println!(
+                "final report written by {}: {}",
+                f["written_by"].as_str().unwrap_or("?"),
+                db.with_extension("md").display()
+            );
+        }
+        Cmd::Ask {
+            db,
+            question,
+            no_cloud,
+        } => {
+            let a = talk_listener::ask::ask(&cfg, &db, &question.join(" "), !no_cloud)?;
+            if let Some(w) = a["warning"].as_str() {
+                println!("warning: {w}");
+            }
+            println!("{}\n\n— {}", a["answer"].as_str().unwrap_or(""), a["model"].as_str().unwrap_or("?"));
         }
         Cmd::Relevance { db } => {
+            talk_listener::model_servers::ensure_for_work()?;
             let store = Store::open(&db)?;
             let analyzer = Analyzer::new(&cfg, true, false, None)?;
             let (scored, hits) = pipeline::rescore(&store, &analyzer)?;
@@ -595,6 +628,9 @@ fn main() -> Result<()> {
             let model: Box<dyn JsonModel> = if use_cloud {
                 Box::new(CloudClient::require(&cfg)?)
             } else {
+                if !req.urls.is_empty() {
+                    talk_listener::model_servers::ensure_llm()?;
+                }
                 let c = LlamaClient::new(&cfg.llm)?;
                 if !c.healthy() && !req.urls.is_empty() {
                     bail!(
@@ -1068,8 +1104,16 @@ fn profile_cmd(cfg: &Config, cmd: ProfileCmd) -> Result<()> {
             let llm = if no_llm {
                 None
             } else {
-                let c = LlamaClient::new(&cfg.llm)?;
-                c.healthy().then_some(c)
+                match talk_listener::model_servers::ensure_llm() {
+                    Ok(()) => {
+                        let c = LlamaClient::new(&cfg.llm)?;
+                        c.healthy().then_some(c)
+                    }
+                    Err(e) => {
+                        tracing::warn!("llama-server: {e:#}");
+                        None
+                    }
+                }
             };
             if llm.is_some() {
                 println!("\nwriting fuller theme descriptions with the local LLM…");
@@ -1117,6 +1161,7 @@ fn profile_cmd(cfg: &Config, cmd: ProfileCmd) -> Result<()> {
             let model: Box<dyn JsonModel> = if cloud {
                 Box::new(CloudClient::require(cfg)?)
             } else {
+                talk_listener::model_servers::ensure_llm()?;
                 let c = LlamaClient::new(&cfg.llm)?;
                 if !c.healthy() {
                     bail!("llama-server not reachable at {}", cfg.llm.url);

@@ -1,5 +1,5 @@
 -- One SQLite file per session. Timestamps are seconds from the start of the audio.
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE IF NOT EXISTS session (
     id              TEXT PRIMARY KEY,
@@ -97,6 +97,17 @@ CREATE TABLE IF NOT EXISTS final_report (
     session_id TEXT PRIMARY KEY,
     json       TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+-- Follow-up questions about the talk, asked after finalizing, with the answers.
+-- Finalizing again folds them into the final report.
+CREATE TABLE IF NOT EXISTS qa (
+    id         INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    at         TEXT NOT NULL,
+    question   TEXT NOT NULL,
+    answer     TEXT NOT NULL,
+    model      TEXT NOT NULL      -- who answered: a Claude model id, or the local LLM
 );
 
 -- Unused in session files: the profile corpus lives in <profile.dir>/corpus.sqlite.
