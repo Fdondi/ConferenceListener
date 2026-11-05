@@ -9,7 +9,7 @@ use std::fmt::Write;
 use anyhow::Result;
 
 use crate::fmt_ts;
-use crate::store::{ItemRow, RecordingRow, SegmentRow, SpeakerRow, Store};
+use crate::store::{DigestRow, ItemRow, RecordingRow, SegmentRow, SpeakerRow, Store};
 
 const FOR_ME_ITEMS: usize = 12;
 /// Items below this relevance are left out of "For me".
@@ -75,21 +75,24 @@ pub fn render(store: &Store) -> Result<String> {
     if !models.is_empty() {
         writeln!(md, "- **Models:** {}", models.join(", "))?;
     }
+    // Digests are the local LLM's work: a lecture Claude reads has none, and needs none.
     let done = windows.iter().filter(|w| w.status == "done").count();
     let failed = windows.iter().filter(|w| w.status == "failed").count();
-    write!(
-        md,
-        "- **Digests:** {} ({} windows covered",
-        digests.len(),
-        done
-    )?;
-    if failed > 0 {
-        write!(md, ", {failed} failed")?;
+    if !digests.is_empty() || failed > 0 {
+        write!(
+            md,
+            "- **Digests:** {} ({} windows covered",
+            digests.len(),
+            done
+        )?;
+        if failed > 0 {
+            write!(md, ", {failed} failed")?;
+        }
+        if done < windows.len() {
+            write!(md, "; run `tl extract` to complete")?;
+        }
+        writeln!(md, ")")?;
     }
-    if done < windows.len() {
-        write!(md, "; run `tl extract` to complete")?;
-    }
-    writeln!(md, ")")?;
     if let Some(lang) = &meta.language {
         writeln!(md, "- **Language:** {lang}")?;
     }
@@ -126,24 +129,65 @@ pub fn render(store: &Store) -> Result<String> {
     // Final reconciled report (finalize pass), or the cloud debrief for older sessions.
     if let Some(f) = &final_report {
         writeln!(md, "## Final\n")?;
-        // The local fallback writes a summary; the cloud writes the organized talk
-        // (rendered as its own section below). Show the summary here only when there
-        // is no organized version.
-        if f["organized"].as_str().is_none()
-            && let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty())
-        {
+        // Claude writes a short summary and the organized talk (its own section below);
+        // the local LLM a longer summary. Older reports hold ids of the local LLM's items
+        // instead of the `questions` and `quotes` Claude writes now.
+        if let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty()) {
             writeln!(md, "{s}\n")?;
+        }
+        let kept = |key: &str| -> Vec<&ItemRow> {
+            f[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_i64().and_then(|id| by_item.get(&id)).copied())
+                .collect()
+        };
+        if let Some(qs) = f["questions"].as_array().filter(|a| !a.is_empty()) {
+            writeln!(md, "**Questions worth asking**\n")?;
+            for q in qs {
+                write!(md, "- {}", q["text"].as_str().unwrap_or(""))?;
+                if let Some(to) = q["to"].as_str().filter(|s| !s.is_empty()) {
+                    write!(md, " → {to}")?;
+                }
+                if let Some(at) = q["at"].as_str().filter(|s| !s.is_empty()) {
+                    write!(md, " [{at}]")?;
+                }
+                writeln!(md)?;
+                if let Some(why) = q["why"].as_str().filter(|s| !s.is_empty()) {
+                    writeln!(md, "  - _{why}_")?;
+                }
+            }
+            writeln!(md)?;
+        } else {
+            let questions = kept("keep_questions");
+            if !questions.is_empty() {
+                writeln!(md, "**Questions**\n")?;
+                for q in questions {
+                    writeln!(
+                        md,
+                        "- {} → {} [{}]",
+                        q.text,
+                        q.slot.map_or("the panel".into(), label),
+                        fmt_ts(q.spans.t0)
+                    )?;
+                }
+                writeln!(md)?;
+            }
         }
         if let Some(kps) = f["key_points"].as_array().filter(|a| !a.is_empty()) {
             writeln!(md, "**Key points**\n")?;
             for (i, kp) in kps.iter().enumerate() {
-                let refs: Vec<String> = kp["item_ids"]
+                let mut refs: Vec<String> = kp["item_ids"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|id| id.as_i64().and_then(|id| by_item.get(&id)))
                     .map(|it| format!("[{}]", fmt_ts(it.spans.t0)))
                     .collect();
+                if let Some(at) = kp["at"].as_str().filter(|s| !s.is_empty()) {
+                    refs.push(format!("[{at}]"));
+                }
                 writeln!(
                     md,
                     "{}. {}{}{}",
@@ -175,40 +219,31 @@ pub fn render(store: &Store) -> Result<String> {
             }
             writeln!(md)?;
         }
-        let kept = |key: &str| -> Vec<&ItemRow> {
-            f[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|id| id.as_i64().and_then(|id| by_item.get(&id)).copied())
-                .collect()
-        };
-        let quotes = kept("keep_quotes");
-        if !quotes.is_empty() {
+        if let Some(qs) = f["quotes"].as_array().filter(|a| !a.is_empty()) {
             writeln!(md, "**Quotes**\n")?;
-            for q in quotes {
-                writeln!(md, "> {}", q.text)?;
+            for q in qs {
+                writeln!(md, "> {}", q["text"].as_str().unwrap_or(""))?;
                 writeln!(
                     md,
                     ">\n> — {}, [{}]\n",
-                    q.slot.map_or("?".into(), label),
-                    fmt_ts(q.spans.t0)
+                    q["who"].as_str().unwrap_or("?"),
+                    q["at"].as_str().unwrap_or("?")
                 )?;
             }
-        }
-        let questions = kept("keep_questions");
-        if !questions.is_empty() {
-            writeln!(md, "**Questions**\n")?;
-            for q in questions {
-                writeln!(
-                    md,
-                    "- {} → {} [{}]",
-                    q.text,
-                    q.slot.map_or("the panel".into(), label),
-                    fmt_ts(q.spans.t0)
-                )?;
+        } else {
+            let quotes = kept("keep_quotes");
+            if !quotes.is_empty() {
+                writeln!(md, "**Quotes**\n")?;
+                for q in quotes {
+                    writeln!(md, "> {}", q.text)?;
+                    writeln!(
+                        md,
+                        ">\n> — {}, [{}]\n",
+                        q.slot.map_or("?".into(), label),
+                        fmt_ts(q.spans.t0)
+                    )?;
+                }
             }
-            writeln!(md)?;
         }
         if let Some(fs) = f["follow_ups"].as_array().filter(|a| !a.is_empty()) {
             writeln!(md, "**Follow-ups**\n")?;
@@ -447,10 +482,10 @@ pub fn render(store: &Store) -> Result<String> {
         writeln!(md, "{}\n", notes.trim())?;
     }
 
-    // Follow-up questions asked after the talk, with the answers.
+    // What the attendee highlighted, commented and asked, with the answers.
     let qa = store.qa()?;
     if !qa.is_empty() {
-        writeln!(md, "## Questions after the talk\n")?;
+        writeln!(md, "## Questions and comments\n")?;
         for t in &qa {
             writeln!(md, "**Q:** {}\n", t.question.trim())?;
             writeln!(md, "{}\n", t.answer.trim())?;
@@ -460,8 +495,10 @@ pub fn render(store: &Store) -> Result<String> {
 
     // Transcript: consecutive segments of one speaker form a paragraph. In a resumed
     // session each capture run is its own section, headed by the wall-clock times it
-    // was recorded and the transcript range it covers.
+    // was recorded and the transcript range it covers. Each digest's summary follows the
+    // last segment it covers.
     writeln!(md, "## Transcript\n")?;
+    let mut next_digest = 0;
     // The capture run a segment belongs to: the last one whose audio starts at or
     // before it (runs are ordered by t_start and their audio does not overlap).
     let sections = recordings.len() > 1;
@@ -481,6 +518,10 @@ pub fn render(store: &Store) -> Result<String> {
     while i < segments.len() {
         let slot = segments[i].slot;
         let start = segments[i].t_start;
+        while let Some(d) = digests.get(next_digest).filter(|d| d.t_end <= start) {
+            write_digest(&mut md, d)?;
+            next_digest += 1;
+        }
         let run = run_of(start);
         if run != section {
             // Emit a section for every run the transcript enters — including runs
@@ -499,7 +540,12 @@ pub fn render(store: &Store) -> Result<String> {
             section = run;
         }
         let mut text = Vec::new();
-        while i < segments.len() && segments[i].slot == slot && run_of(segments[i].t_start) == section
+        while i < segments.len()
+            && segments[i].slot == slot
+            && run_of(segments[i].t_start) == section
+            && !digests
+                .get(next_digest)
+                .is_some_and(|d| d.t_end <= segments[i].t_start)
         {
             let s = &segments[i];
             text.push(if s.overlap {
@@ -517,7 +563,21 @@ pub fn render(store: &Store) -> Result<String> {
             text.join(" ")
         )?;
     }
+    for d in digests.iter().skip(next_digest) {
+        write_digest(&mut md, d)?;
+    }
     Ok(md)
+}
+
+/// One digest's running summary, set off from the transcript around it.
+fn write_digest(md: &mut String, d: &DigestRow) -> Result<()> {
+    writeln!(
+        md,
+        "> **Summary at {}:** {}\n",
+        fmt_ts(d.t_end),
+        d.summary.replace('\n', " ")
+    )?;
+    Ok(())
 }
 
 /// RFC 3339 → "YYYY-MM-DD HH:MM:SS" in the offset it was recorded in (the raw string
@@ -692,6 +752,68 @@ mod tests {
         // Key points still render.
         assert!(md.contains("1. Offer help. [00:00]"));
         assert!(!md.contains("## Summary"), "final replaces the running summary");
+    }
+
+    #[test]
+    fn claudes_report_shows_questions_first_and_its_own_quotes() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        s.insert_segment(&seg(0, 0.0, 4.0, "We need Rust help.")).unwrap();
+        s.set_final_report(&serde_json::json!({
+            "organized": "## Intro\n\n[00:00] S0: We need Rust help.",
+            "summary": "A plea for Rust help.",
+            "questions": [{"text": "Which part first?", "to": "Ada", "at": "00:02", "why": "It sets the plan."}],
+            "key_points": [{"text": "Offer help.", "at": "00:03", "source": "transcript"}],
+            "quotes": [{"text": "We need Rust help.", "who": "Ada", "at": "00:01"}],
+            "explanations": [],
+            "follow_ups": []
+        }))
+        .unwrap();
+        let md = render(&s).unwrap();
+        assert!(md.contains("## Final\n\nA plea for Rust help.\n\n**Questions worth asking**"));
+        assert!(md.contains("- Which part first? → Ada [00:02]\n  - _It sets the plan._"));
+        assert!(md.contains("1. Offer help. [00:03]"));
+        assert!(md.contains("> We need Rust help.\n>\n> — Ada, [00:01]"));
+        assert!(md.find("Questions worth asking").unwrap() < md.find("Key points").unwrap());
+        assert!(md.contains("## The talk, organized"));
+    }
+
+    #[test]
+    fn a_lecture_without_digests_does_not_ask_for_them() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        let a = s.insert_segment(&seg(0, 0.0, 4.0, "Hello.")).unwrap();
+        s.insert_window(0.0, 4.0, a, a).unwrap();
+        let md = render(&s).unwrap();
+        assert!(!md.contains("**Digests:**"), "{md}");
+    }
+
+    #[test]
+    fn summaries_sit_between_the_stretches_they_cover() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s.insert_segment(&seg(0, 0.0, 4.0, "First stretch.")).unwrap();
+        let b = s.insert_segment(&seg(0, 4.0, 8.0, "Still first.")).unwrap();
+        let c = s.insert_segment(&seg(0, 8.0, 12.0, "Second stretch.")).unwrap();
+        let d = s.insert_segment(&seg(0, 12.0, 16.0, "The tail.")).unwrap();
+        let w1 = s.insert_window(0.0, 8.0, a, b).unwrap();
+        let w2 = s.insert_window(8.0, 12.0, c, c).unwrap();
+        s.store_digest_result(0.0, 8.0, w1, &[w1], "Summary one.", &[]).unwrap();
+        s.store_digest_result(8.0, 12.0, w2, &[w2], "Summary two.", &[]).unwrap();
+        let _ = d;
+        let md = render(&s).unwrap();
+        let transcript = &md[md.find("## Transcript").unwrap()..];
+        // The one speaker's paragraph is split where a summary goes.
+        assert!(transcript.contains(
+            "**[00:00] S0:** First stretch. Still first.\n\n> **Summary at 00:08:** Summary one.\n\n**[00:08] S0:** Second stretch.\n\n> **Summary at 00:12:** Summary two.\n\n**[00:12] S0:** The tail."
+        ), "{transcript}");
+    }
+
+    #[test]
+    fn a_summary_past_the_last_segment_still_shows() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s.insert_segment(&seg(0, 0.0, 4.0, "Only stretch.")).unwrap();
+        let w = s.insert_window(0.0, 4.0, a, a).unwrap();
+        s.store_digest_result(0.0, 4.0, w, &[w], "All of it.", &[]).unwrap();
+        let md = render(&s).unwrap();
+        assert!(md.ends_with("**[00:00] S0:** Only stretch.\n\n> **Summary at 00:04:** All of it.\n\n"), "{md}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 -- One SQLite file per lesson (the data model's middle level: a course groups lessons,
 -- a lesson groups recordings). Timestamps are seconds from the start of the audio.
-PRAGMA user_version = 7;
+PRAGMA user_version = 9;
 
 CREATE TABLE IF NOT EXISTS session (
     id              TEXT PRIMARY KEY,
@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS session (
     diar_model      TEXT,
     llm_model       TEXT,
     course          TEXT,                   -- course slug this lesson belongs to, if any
-    kept_unassigned INTEGER NOT NULL DEFAULT 0  -- explicitly moved out of a course ("keep unassigned")
+    kept_unassigned INTEGER NOT NULL DEFAULT 0, -- explicitly moved out of a course ("keep unassigned")
+    cloud_override  INTEGER                 -- NULL follows the course, 0 offline, 1 Claude allowed
 );
 
 -- One row per recording: a continuous capture run — the original live lesson and each
@@ -152,7 +153,8 @@ CREATE TABLE IF NOT EXISTS cloud_call (
     cache_write   INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL NOT NULL DEFAULT 0,
     ok            INTEGER NOT NULL,
-    error         TEXT
+    error         TEXT,
+    duration_secs REAL                    -- NULL on calls from before it was recorded
 );
 
 -- End-of-session debrief (cloud): ranked takeaways, hooks per speaker, follow-ups.

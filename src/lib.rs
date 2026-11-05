@@ -23,6 +23,7 @@ pub mod pipeline;
 pub mod prime;
 pub mod profile;
 pub mod relevance;
+pub mod removal;
 pub mod report;
 pub mod search;
 pub mod server;

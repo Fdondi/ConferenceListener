@@ -155,13 +155,31 @@ pub struct CloudCallRow {
     pub cost_usd: f64,
     pub ok: bool,
     pub error: Option<String>,
+    /// How long the call took, retries included. `None` on older calls.
+    pub duration_secs: Option<f64>,
 }
 
 /// Item types the local LLM produces per window; re-extraction replaces only these.
 /// `ask` only appears in sessions from before digests replaced per-window extraction.
 pub const EXTRACTED_KINDS: [&str; 4] = ["claim", "ask", "quote", "question"];
 
-#[derive(Debug, Clone, PartialEq)]
+/// What removing part of a transcript takes with it (see [`Store::remove_range`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RemovalCounts {
+    pub segments: usize,
+    pub digests: usize,
+    pub items: usize,
+    pub marks: usize,
+    pub speakers: usize,
+    pub qa: usize,
+    pub final_report: bool,
+    pub debrief: bool,
+    /// Claude calls whose request held some of the removed text: those copies already
+    /// left this machine and cannot be recalled.
+    pub cloud_calls_with_text: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DigestRow {
     pub id: i64,
     pub t_start: f64,
@@ -380,6 +398,25 @@ impl Store {
         self.conn.execute(
             "UPDATE session SET kept_unassigned = ?1 WHERE id = ?2",
             params![kept as i64, self.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The lesson's own say on Claude: `Some(false)` offline, `Some(true)` allowed even
+    /// when its course is offline, `None` follows the course.
+    pub fn cloud_override(&self) -> Result<Option<bool>> {
+        let value: Option<i64> = self.conn.query_row(
+            "SELECT cloud_override FROM session WHERE id = ?1",
+            [&self.session_id],
+            |r| r.get(0),
+        )?;
+        Ok(value.map(|v| v != 0))
+    }
+
+    pub fn set_cloud_override(&self, value: Option<bool>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET cloud_override = ?1 WHERE id = ?2",
+            params![value.map(i64::from), self.session_id],
         )?;
         Ok(())
     }
@@ -779,8 +816,9 @@ impl Store {
     pub fn log_cloud_call(&self, c: &CloudCallRow) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO cloud_call (session_id, at, purpose, model, request_json, response_text,
-                input_tokens, output_tokens, cache_read, cache_write, cost_usd, ok, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                input_tokens, output_tokens, cache_read, cache_write, cost_usd, ok, error,
+                duration_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 self.session_id,
                 c.at,
@@ -794,7 +832,8 @@ impl Store {
                 c.cache_write as i64,
                 c.cost_usd,
                 c.ok as i64,
-                c.error
+                c.error,
+                c.duration_secs
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -803,7 +842,7 @@ impl Store {
     pub fn cloud_calls(&self) -> Result<Vec<CloudCallRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, at, purpose, model, request_json, response_text, input_tokens,
-                    output_tokens, cache_read, cache_write, cost_usd, ok, error
+                    output_tokens, cache_read, cache_write, cost_usd, ok, error, duration_secs
              FROM cloud_call WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([&self.session_id], |r| {
@@ -821,6 +860,7 @@ impl Store {
                 cost_usd: r.get(10)?,
                 ok: r.get::<_, i64>(11)? != 0,
                 error: r.get(12)?,
+                duration_secs: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -926,6 +966,165 @@ impl Store {
     /// The latest curated summary, when at least one digest ran.
     pub fn latest_summary(&self) -> Result<Option<String>> {
         Ok(self.digests()?.pop().map(|d| d.summary))
+    }
+
+    // ---- removing part of a transcript ------------------------------------------------
+
+    /// Remove every segment overlapping `[from, to)` and whatever was derived from it, in
+    /// one transaction. `dry_run` rolls back and only reports the counts. Nothing happens
+    /// when no segment is in the range.
+    ///
+    /// The running summary is cumulative, so every digest that ended after `from` goes,
+    /// with the items from those digests on; their windows return to pending so the local
+    /// model can rebuild them. The final report, the debrief and the conversation may
+    /// quote the removed text, so they go whole. Stored Claude requests and responses are
+    /// blanked, keeping tokens and cost so the spend stays right. Follow with
+    /// [`Store::compact`], or the text lingers in the file's free pages.
+    pub fn remove_range(&mut self, from: f64, to: f64, dry_run: bool) -> Result<RemovalCounts> {
+        let removed: Vec<SegmentRow> = self
+            .segments()?
+            .into_iter()
+            .filter(|s| s.t_end > from && s.t_start < to)
+            .collect();
+        if removed.is_empty() {
+            return Ok(RemovalCounts::default());
+        }
+        let ids: std::collections::HashSet<i64> = removed.iter().map(|s| s.id).collect();
+
+        // Requests are stored as JSON, so look for the text as JSON escapes it. Short
+        // segments ("Yes.") would match anything, unless they are all there is.
+        let mut escaped: Vec<String> = Vec::new();
+        for s in &removed {
+            let quoted = serde_json::to_string(s.text.trim())?;
+            escaped.push(quoted[1..quoted.len() - 1].to_string());
+        }
+        let long: Vec<&String> = escaped.iter().filter(|t| t.len() >= 25).collect();
+        let needles: Vec<&String> = if long.is_empty() {
+            escaped.iter().filter(|t| !t.is_empty()).collect()
+        } else {
+            long
+        };
+        let cloud_calls_with_text = self
+            .cloud_calls()?
+            .iter()
+            .filter(|c| needles.iter().any(|t| c.request_json.contains(t.as_str())))
+            .count();
+
+        let stale: Vec<DigestRow> = self
+            .digests()?
+            .into_iter()
+            .filter(|d| d.t_end > from)
+            .collect();
+        let cut = stale.iter().map(|d| d.t_start).reduce(f64::min);
+        let items: Vec<i64> = self
+            .items()?
+            .into_iter()
+            .filter(|i| {
+                cut.is_some_and(|c| i.spans.t0 >= c)
+                    || (i.spans.t1 > from && i.spans.t0 < to)
+                    || i.spans.segment_ids.iter().any(|id| ids.contains(id))
+            })
+            .map(|i| i.id)
+            .collect();
+        let mut counts = RemovalCounts {
+            segments: removed.len(),
+            digests: stale.len(),
+            items: items.len(),
+            qa: self.qa()?.len(),
+            final_report: self.final_report()?.is_some(),
+            debrief: self.debrief()?.is_some(),
+            cloud_calls_with_text,
+            ..Default::default()
+        };
+        let old_end = self.transcript_end()?;
+        // Digested windows from the cut on lost their summary, so they all go back to
+        // pending; without digests only the windows that overlap the range change.
+        let (win_from, win_to) = match cut {
+            Some(c) => (c.min(from), f64::MAX),
+            None => (from, to),
+        };
+
+        let session = self.session_id.clone();
+        let tx = self.conn.transaction()?;
+        for id in &items {
+            tx.execute("DELETE FROM label WHERE item_id = ?1", [id])?;
+            tx.execute("DELETE FROM item WHERE id = ?1", [id])?;
+        }
+        tx.execute(
+            "DELETE FROM segment WHERE session_id = ?1 AND t_end > ?2 AND t_start < ?3",
+            params![session, from, to],
+        )?;
+        tx.execute(
+            "DELETE FROM digest WHERE session_id = ?1 AND t_end > ?2",
+            params![session, from],
+        )?;
+        tx.execute(
+            "UPDATE window SET summary_line = NULL,
+                    status = CASE WHEN EXISTS (
+                        SELECT 1 FROM segment s
+                        WHERE s.session_id = window.session_id
+                          AND s.id BETWEEN window.seg_first AND window.seg_last
+                    ) THEN 'pending' ELSE 'done' END
+             WHERE session_id = ?1 AND t_end > ?2 AND t_start < ?3",
+            params![session, win_from, win_to],
+        )?;
+        tx.execute("DELETE FROM final_report WHERE session_id = ?1", [&session])?;
+        tx.execute("DELETE FROM debrief WHERE session_id = ?1", [&session])?;
+        tx.execute("DELETE FROM qa WHERE session_id = ?1", [&session])?;
+        counts.marks = tx.execute(
+            "DELETE FROM mark WHERE session_id = ?1 AND t >= ?2 AND t < ?3",
+            params![session, from, to],
+        )?;
+        counts.speakers = tx.execute(
+            "DELETE FROM speaker WHERE session_id = ?1 AND slot NOT IN
+                 (SELECT slot FROM segment WHERE session_id = ?1)",
+            [&session],
+        )?;
+        tx.execute(
+            "UPDATE cloud_call SET request_json = '{\"removed\":true}', response_text = NULL,
+                    error = NULL
+             WHERE session_id = ?1",
+            [&session],
+        )?;
+        // Removing the tail shortens the lesson; a cut in the middle keeps the timeline.
+        if to >= old_end {
+            let new_end: f64 = tx.query_row(
+                "SELECT COALESCE(MAX(t_end), 0) FROM segment WHERE session_id = ?1",
+                [&session],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE session SET duration_secs = ?1 WHERE id = ?2",
+                params![new_end, session],
+            )?;
+            tx.execute(
+                "DELETE FROM recording WHERE session_id = ?1 AND t_start > 0 AND t_start >= ?2",
+                params![session, new_end],
+            )?;
+            tx.execute(
+                "UPDATE recording SET t_end = ?1 WHERE session_id = ?2 AND t_end > ?1",
+                params![new_end, session],
+            )?;
+        }
+        if dry_run {
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
+        Ok(counts)
+    }
+
+    /// Rebuild the search indexes and rewrite the database file, so deleted text is gone
+    /// from the indexes, the free pages and the write-ahead log.
+    pub fn compact(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT INTO segment_fts (segment_fts) VALUES ('rebuild');
+             INSERT INTO item_fts (item_fts) VALUES ('rebuild');
+             VACUUM;",
+        )?;
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     // ---- manual notes, final report ---------------------------------------------------
@@ -1082,6 +1281,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if !cols.iter().any(|c| c == "kept_unassigned") {
         conn.execute_batch("ALTER TABLE session ADD COLUMN kept_unassigned INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !cols.iter().any(|c| c == "cloud_override") {
+        conn.execute_batch("ALTER TABLE session ADD COLUMN cloud_override INTEGER")?;
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(cloud_call)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "duration_secs") {
+        conn.execute_batch("ALTER TABLE cloud_call ADD COLUMN duration_secs REAL")?;
     }
     Ok(())
 }
@@ -1295,9 +1504,11 @@ pub(crate) mod tests {
             request_json: "{}".into(),
             cost_usd: 0.02,
             ok: true,
+            duration_secs: Some(12.5),
             ..Default::default()
         })
         .unwrap();
+        assert_eq!(s.cloud_calls().unwrap()[0].duration_secs, Some(12.5));
         let (spent, n) = s.cloud_spend(Some("takeaway")).unwrap();
         assert!((spent - 0.02).abs() < 1e-12);
         assert_eq!(n, 1);

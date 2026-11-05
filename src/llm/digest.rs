@@ -1,14 +1,15 @@
-//! Curated digests: every ~10 minutes the LLM updates the running summary and emits at
-//! most two notable quotes, claims and questions. The update is usually incremental —
+//! Curated digests, written by the local LLM when Claude can't be used: every ~10 minutes
+//! it reads the last summary and the new stretch of transcript, updates the summary and
+//! emits at most two notable quotes and claims. The update is usually incremental —
 //! sentences to append plus at most a few exact find→replace edits — so only the delta
-//! has to be generated; a full new summary is written on compaction (the transcript
-//! prefix restarts), when the summary outgrows its word cap, at the start of a talk, or
-//! when the model deems the new material reorganizing enough to deserve one.
+//! has to be generated; a full new summary is written at the start of a talk, when the
+//! summary outgrows its word cap, or when the model deems the new material reorganizing
+//! enough to deserve one.
 //!
-//! The prompt carries the past transcript stretches as a stable prefix (llama-server
-//! reuses their KV cache between digests), capped by `digest.compact_tokens`. The cap
-//! rule is deterministic and replayed from the stored digest rows, so resume needs no
-//! extra persisted state.
+//! The summary is the model's only memory of the talk: earlier transcript isn't in the
+//! prompt, so a digest costs about the same at minute 100 as at minute 10. Questions worth
+//! asking are left to Claude (see `crate::finalize`): a stretch and a small model can't
+//! judge them.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -28,8 +29,8 @@ pub const SUMMARY_REWRITE_WORDS: usize = 220;
 /// Static instructions; identical for every digest so llama-server can reuse its KV cache.
 pub const SYSTEM_PROMPT: &str = "\
 You are the curator of notes for a live talk, panel or round table. Roughly every ten \
-minutes you receive the transcript stretches processed so far, the current curated \
-summary, and the new part of the transcript. Your job: keep the summary worth reading, \
+minutes you receive the current curated summary, which is all that remains of the talk \
+so far, and the new part of the transcript. Your job: keep the summary worth reading, \
 and surface only what is genuinely worth remembering.
 
 Each transcript line looks like `#<id> [mm:ss] S<n>: <text>`, where <id> is the segment id \
@@ -55,8 +56,6 @@ Then, from this stretch only, return JSON with:
 attendee would regret missing (findings, numbers, decisions, strong opinions). \
 Rewrite each as one short, self-contained English sentence. Return [] when nothing \
 qualifies — most stretches do not.
-- questions: at most 2 questions worth asking a speaker, based on this stretch. Return \
-[] when none arise naturally.
 - quote_spans: at most 2 passages genuinely worth quoting word for word (a crisp or \
 surprising formulation, not just an important fact). Give only their segment ids and \
 why. Return [] when none qualify.
@@ -120,8 +119,6 @@ pub struct Digest {
     #[serde(default)]
     pub claims: Vec<Statement>,
     #[serde(default)]
-    pub questions: Vec<Statement>,
-    #[serde(default)]
     pub quote_spans: Vec<QuoteSpan>,
     #[serde(default)]
     pub speaker_intros: Vec<SpeakerIntro>,
@@ -168,7 +165,6 @@ pub fn schema() -> Value {
             "appends": {"type": "array", "items": text(300), "maxItems": 4},
             "edits": {"type": "array", "items": edit, "maxItems": 3},
             "claims": {"type": "array", "items": statement, "maxItems": 2},
-            "questions": {"type": "array", "items": statement, "maxItems": 2},
             "quote_spans": {"type": "array", "maxItems": 2, "items": {
                 "type": "object",
                 "properties": {"segs": segs, "why": text(120)},
@@ -191,24 +187,17 @@ pub fn schema() -> Value {
         },
         "required": [
             "rewrite", "summary", "appends", "edits",
-            "claims", "questions", "quote_spans", "speaker_intros", "corrections"
+            "claims", "quote_spans", "speaker_intros", "corrections"
         ],
         "additionalProperties": false,
     })
-}
-
-/// Rough token estimate: ~4 characters per token, same heuristic as the client's
-/// `max_input_chars`.
-pub fn est_tokens(s: &str) -> usize {
-    s.len().div_ceil(4)
 }
 
 pub fn word_count(s: &str) -> usize {
     s.split_whitespace().count()
 }
 
-/// The `#<id> [mm:ss] S<n>: <text>` lines of a stretch, shared by the prompt prefix and
-/// the new transcript.
+/// The `#<id> [mm:ss] S<n>: <text>` lines of a stretch.
 pub fn stretch_block(segments: &[SegmentRow]) -> String {
     let mut out = String::new();
     for s in segments {
@@ -223,37 +212,13 @@ pub fn stretch_block(segments: &[SegmentRow]) -> String {
     out
 }
 
-/// Which past stretch blocks belong to the digest prompt, and whether the incoming
-/// stretch triggers compaction. Blocks are `(token estimate, text)`, oldest first; the
-/// prefix grows until the next block would exceed `budget`, at which point it restarts
-/// from that block. The same rule runs live and on resume (rebuilt from the stored
-/// digest rows), so epochs reproduce without persisted state.
-pub fn plan_prefix(blocks: &[(usize, String)], incoming: usize, budget: usize) -> (Vec<String>, bool) {
-    let mut prefix: Vec<&(usize, String)> = Vec::new();
-    let mut used = 0;
-    for b in blocks {
-        if used + b.0 > budget {
-            prefix.clear();
-            used = 0;
-        }
-        prefix.push(b);
-        used += b.0;
-    }
-    if used + incoming > budget {
-        return (Vec::new(), true);
-    }
-    (prefix.into_iter().map(|(_, b)| b.clone()).collect(), false)
-}
-
 /// How many course-vocabulary words the digest prompt lists (the preset is capped higher).
 const VOCAB_IN_PROMPT: usize = 120;
 
-/// Render the digest's user message: past transcript stretches (stable prefix), then the
-/// per-call tail with the current summary and the new transcript. `vocabulary` is the
-/// lesson's course preset: the correct spellings of the topic's words, so the model can
-/// spot (and report) mistranscriptions of them.
+/// Render the digest's user message: the current summary and the new transcript.
+/// `vocabulary` is the lesson's course preset: the correct spellings of the topic's words,
+/// so the model can spot (and report) mistranscriptions of them.
 pub fn digest_prompt(
-    prefix: &[String],
     prev_summary: &str,
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
@@ -262,14 +227,6 @@ pub fn digest_prompt(
     rewrite: bool,
 ) -> String {
     let mut out = String::new();
-    if !prefix.is_empty() {
-        out.push_str("Transcript stretches so far (already reflected in the current summary):\n\n");
-        for b in prefix {
-            out.push_str(b);
-            out.push('\n');
-        }
-        out.push('\n');
-    }
     out.push_str(if rewrite { REWRITE_LINE } else { APPEND_LINE });
     out.push_str("\n\n");
     let named: Vec<String> = speakers
@@ -365,14 +322,13 @@ pub fn apply(prev: &str, d: &Digest) -> Applied {
 pub fn run_digest(
     client: &LlamaClient,
     prev_summary: &str,
-    prefix: &[String],
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
     expected: &[String],
     vocabulary: &[String],
     rewrite: bool,
 ) -> Result<(Digest, Applied, Timings)> {
-    let user = digest_prompt(prefix, prev_summary, segments, speakers, expected, vocabulary, rewrite);
+    let user = digest_prompt(prev_summary, segments, speakers, expected, vocabulary, rewrite);
     let schema = schema();
     let attempt = || -> Result<(Digest, Applied, Timings)> {
         let c = client.complete_json(SYSTEM_PROMPT, &user, &schema)?;
@@ -405,7 +361,7 @@ mod tests {
             "appends":["The panel moved on to inference costs."],
             "edits":[{"find":"three vendors","replace":"four vendors"}],
             "claims":[{"text":"Speculative decoding halves latency.","slot":1,"segs":[12,13],"importance":0.8}],
-            "questions":[],"quote_spans":[],"speaker_intros":[]}"#;
+            "quote_spans":[],"speaker_intros":[]}"#;
         let d = parse(raw).unwrap();
         assert!(!d.rewrite);
         let a = apply("So far: three vendors compared their models.", &d);
@@ -420,7 +376,7 @@ mod tests {
     #[test]
     fn rewrite_replaces_the_summary() {
         let raw = r#"{"rewrite":true,"summary":" Fresh account of the whole talk. ",
-            "appends":[],"edits":[],"claims":[],"questions":[],"quote_spans":[],"speaker_intros":[]}"#;
+            "appends":[],"edits":[],"claims":[],"quote_spans":[],"speaker_intros":[]}"#;
         let d = parse(raw).unwrap();
         assert!(d.rewrite);
         let a = apply("Old summary.", &d);
@@ -433,7 +389,7 @@ mod tests {
             r#"{"rewrite":false,"summary":"","appends":["New point."],
             "edits":[{"find":"absent","replace":"x"},{"find":"","replace":"y"},
                      {"find":"same","replace":"same"}],
-            "claims":[],"questions":[],"quote_spans":[],"speaker_intros":[]}"#,
+            "claims":[],"quote_spans":[],"speaker_intros":[]}"#,
         )
         .unwrap();
         let a = apply("Existing summary.", &d);
@@ -443,7 +399,8 @@ mod tests {
 
     #[test]
     fn old_full_summary_output_still_parses() {
-        // Output shape written before the delta format: keep it readable.
+        // Output shape written before the delta format, and before questions moved to
+        // Claude: keep it readable.
         let raw = r#"{"summary":"Panel on local-first AI; costs discussed.",
             "claims":[{"text":"Speculative decoding halves latency.","slot":1,"segs":[12,13],"importance":0.8}],
             "questions":[{"text":"Does that hold on iGPUs?","segs":[14,14],"importance":0.6}],
@@ -468,27 +425,15 @@ mod tests {
     }
 
     #[test]
-    fn prefix_grows_until_the_budget_then_restarts() {
-        let b = |i: usize| (1000, format!("block{i}"));
-        // Two blocks fit; the third restarts the epoch from itself.
-        let (p, _) = plan_prefix(&[b(1), b(2), b(3)], 0, 2500);
-        assert_eq!(p, vec!["block3"]);
-        // The incoming stretch still fits next to the current prefix.
-        let (p, compact) = plan_prefix(&[b(1), b(2)], 500, 2500);
-        assert_eq!(p, vec!["block1", "block2"]);
-        assert!(!compact);
-        // When it would not, compact: empty prefix, full rewrite.
-        let (p, compact) = plan_prefix(&[b(1), b(2)], 1000, 2500);
-        assert!(p.is_empty());
-        assert!(compact);
-        // A single oversized block means every digest compacts: rewrite, tail only.
-        let (p, compact) = plan_prefix(&[(4000, "huge".into())], 100, 2500);
-        assert!(p.is_empty());
-        assert!(compact);
+    fn the_schema_and_the_prompt_ask_for_no_questions() {
+        let s = schema();
+        assert!(s["properties"].get("questions").is_none());
+        assert!(!s["required"].as_array().unwrap().contains(&json!("questions")));
+        assert!(!SYSTEM_PROMPT.contains("questions"));
     }
 
     #[test]
-    fn prompt_carries_prefix_summary_and_new_stretch() {
+    fn prompt_carries_the_summary_and_new_stretch_only() {
         let segs = vec![SegmentRow {
             id: 9,
             slot: 0,
@@ -498,7 +443,6 @@ mod tests {
             overlap: false,
         }];
         let p = digest_prompt(
-            &["Stretch [00:00–01:00]:\n#1 [00:00] S0: Hello.\n".into()],
             "First ten minutes: intro.",
             &segs,
             &[],
@@ -506,20 +450,19 @@ mod tests {
             &["Kubernetes".into(), "WebGraph".into()],
             false,
         );
-        let prefix_at = p
-            .find("Transcript stretches so far")
-            .expect("prefix first");
         let mode_at = p.find("Update mode: append").expect("mode line");
         let summary_at = p.find("Current summary:\nFirst ten minutes: intro.").expect("summary");
         let new_at = p.find("#9 [01:00] S0: Hello again.").expect("new transcript");
-        assert!(prefix_at < mode_at && mode_at < summary_at && summary_at < new_at);
+        assert!(mode_at < summary_at && summary_at < new_at);
+        assert!(!p.contains("Transcript stretches"), "no past transcript");
+        assert_eq!(p.matches("] S0: ").count(), 1, "only the new stretch");
         assert!(p.contains("Expected speakers"));
         assert!(p.contains("Course vocabulary (correct spellings of the topic's words): Kubernetes, WebGraph"));
     }
 
     #[test]
     fn rewrite_prompt_asks_for_the_full_summary() {
-        let p = digest_prompt(&[], "", &[], &[], &[], &[], true);
+        let p = digest_prompt("", &[], &[], &[], &[], true);
         assert!(p.contains("Update mode: rewrite"));
         assert!(p.contains("(none yet; this is the start of the talk)"));
     }
@@ -528,7 +471,7 @@ mod tests {
     fn parses_corrections_and_defaults_them_away() {
         let d = parse(
             r#"{"rewrite":false,"summary":"","appends":[],"edits":[],
-            "claims":[],"questions":[],"quote_spans":[],"speaker_intros":[],
+            "claims":[],"quote_spans":[],"speaker_intros":[],
             "corrections":[{"heard":"kubernetis","intended":"Kubernetes","confidence":0.9}]}"#,
         )
         .unwrap();

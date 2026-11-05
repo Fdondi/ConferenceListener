@@ -153,6 +153,12 @@ textarea { min-height: 64px; resize: vertical; }
 .turn .who time { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .seg.overlap { text-decoration: underline dotted var(--muted); }
 .seg.hl { background: var(--spot-soft); }
+.seg.sel { background: var(--spot-soft); box-shadow: 0 1px 0 var(--spot); }
+.stretch-summary { font-family: var(--ui); font-size: 14px; border-left: 3px solid var(--spot); background: var(--sunk);
+  padding: 8px 12px; margin: 0 0 12px; border-radius: 0 6px 6px 0; }
+.final-q { margin: 8px 0; }
+.final-q .text { font-family: var(--speech); font-size: 16px; }
+details > summary { cursor: pointer; }
 
 .drafts .q { font-family: var(--speech); font-size: 16px; margin: 4px 0; }
 .timeline .win { border-top: 1px solid var(--line); padding: 10px 0; }
@@ -270,7 +276,8 @@ ol.plain li { margin: 4px 0; }
         <label class="field"><span>Language</span>
           <select id="lLang"><option value="">Default (course / config)</option><option value="auto">Detect from the first seconds</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
         <label class="check"><input type="checkbox" id="lKeep"> Keep the audio (off by default; transcription happens in place)</label>
-        <label class="check"><input type="checkbox" id="lNoCloud"> No Claude calls in this session</label>
+        <label class="check" id="lNoCloudRow"><input type="checkbox" id="lNoCloud"> Keep this lesson offline (it never goes to Claude until you say otherwise)</label>
+        <label class="check" id="lAllowRow" hidden><input type="checkbox" id="lAllowCloud"> This course is offline. Allow Claude for this lesson anyway</label>
         <label class="check" id="lAckRow" hidden><input type="checkbox" id="lAck"> I have read the recording rules and may record this session</label>
         <div class="row"><button class="btn live" id="lStart">Start listening</button><button class="btn" id="lStop">Stop</button></div>
         <p class="error" id="lErr"></p>
@@ -291,7 +298,6 @@ ol.plain li { margin: 4px 0; }
     <p id="dSummaryText" class="small"></p>
   </div>
   <div class="toolbar">
-    <button class="btn primary" id="dQuestion">Prep my question</button>
     <input type="text" id="dNote" placeholder="Note for this moment (optional)">
     <button class="btn" id="dMark">Mark this moment</button>
     <button class="btn" id="dPause">Pause</button>
@@ -300,11 +306,20 @@ ol.plain li { margin: 4px 0; }
   </div>
   <div class="cols wide-left">
     <div>
-      <div class="panel drafts" id="drafts" hidden></div>
+      <div class="panel" style="margin-bottom:20px">
+        <h2>Ask about this moment</h2>
+        <div class="row" style="margin-bottom:8px"><span class="muted small" id="dSel"></span><button class="btn" id="dSelClear" hidden>Clear highlight</button></div>
+        <label class="field"><span>Your comment (optional with a highlight; Ctrl+Enter to send)</span>
+          <textarea id="dComment" rows="2" placeholder="Is this worth asking? What do they mean by …?"></textarea></label>
+        <div class="row"><button class="btn primary" id="dAsk" disabled>Ask</button><span class="error" id="dAskErr"></span></div>
+      </div>
+      <div class="panel drafts" id="drafts" hidden style="margin-bottom:20px"></div>
       <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
-      <h2>Feed</h2>
-      <div class="subnav" id="feedTabs" role="tablist"></div>
-      <div id="feed"><p class="empty">Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.</p></div>
+      <div id="dFeedBox">
+        <h2>Feed</h2>
+        <div class="subnav" id="feedTabs" role="tablist"></div>
+        <div id="feed"><p class="empty">Notable quotes and claims appear here roughly every ten minutes, as the local model updates the summary.</p></div>
+      </div>
     </div>
     <div>
       <h2>Transcript</h2>
@@ -320,15 +335,22 @@ ol.plain li { margin: 4px 0; }
     <span class="error" id="aWait"></span>
     <span class="error" id="aErr"></span>
   </div>
+  <div class="row" style="margin-bottom:14px">
+    <span class="muted small" id="aCloudText"></span>
+    <button class="btn" id="aCloud"></button>
+    <button class="btn" id="aCloudUndo" hidden>Undo</button>
+    <span class="error" id="aCloudErr"></span>
+  </div>
   <p class="rules unclear" id="aWarn" hidden></p>
   <div class="panel" id="finalPanel"></div>
-  <div class="panel" id="qaPanel" style="margin-top:20px" hidden>
+  <div class="panel" id="qaPanel" style="margin-top:20px">
     <h2>Ask about this talk</h2>
-    <p class="muted small">Answers come from the whole transcript (with the local model: from the parts that match your words). When the conversation turned up something the report should say, press “Finalize conversation” to update it.</p>
+    <p class="muted small">Answers come from the whole transcript (with the local model: from the parts that match your words). Finalizing folds the conversation into the report.</p>
     <div id="qaList"></div>
-    <label class="field"><span>Your question (Ctrl+Enter to ask)</span>
+    <div class="row" style="margin-bottom:8px"><span class="muted small" id="qaSel"></span><button class="btn" id="qaSelClear" hidden>Clear highlight</button></div>
+    <label class="field"><span>Your comment (optional with a highlight; Ctrl+Enter to send)</span>
       <textarea id="qaInput" rows="2" placeholder="What did they mean by …? I think the report is missing …"></textarea></label>
-    <div class="row"><button class="btn primary" id="qaAsk">Ask</button>
+    <div class="row"><button class="btn primary" id="qaAsk" disabled>Ask</button>
       <button class="btn" id="qaFinalize" hidden>Finalize conversation</button>
       <span class="error" id="qaErr"></span></div>
   </div>
@@ -345,6 +367,21 @@ ol.plain li { margin: 4px 0; }
     <div>
       <div id="marks"></div>
       <h2>Transcript</h2>
+      <div class="toolbar">
+        <input type="text" id="aSeek" placeholder="Go to mm:ss or h:mm:ss" aria-label="Go to a time in the transcript">
+        <button class="btn" id="aSeekGo">Go</button>
+        <span class="error" id="aSeekErr"></span>
+      </div>
+      <details class="panel" id="rmPanel" style="margin-bottom:14px">
+        <summary>Remove part of this transcript</summary>
+        <p class="muted small">Deletes the text and everything that may repeat it: summaries from that point on, claims and quotes, the report, questions and answers, stored Claude requests, the retained audio. A preview shows the counts first. Your notes and the course vocabulary are not touched, and text already sent to Claude can't be recalled.</p>
+        <div class="row">
+          <label class="field" style="margin:0"><span>From</span><input type="text" id="rmFrom" placeholder="mm:ss" style="width:110px"></label>
+          <label class="field" style="margin:0"><span>To (empty means the end)</span><input type="text" id="rmTo" placeholder="mm:ss" style="width:110px"></label>
+          <button class="btn live" id="rmGo">Preview and remove…</button>
+        </div>
+        <p class="error" id="rmErr"></p>
+      </details>
       <div class="transcript" id="fullTranscript"></div>
     </div>
   </div>
@@ -428,7 +465,8 @@ async function api(path, body) {
 }
 
 const S = { id: null, data: null, lastSeg: 0, status: null, tab: "before", course: null, courseList: [],
-  courseGroups: null, courseSel: new Set(), popId: null, feedTab: "all", momentsTab: "all" };
+  courseGroups: null, courseSel: new Set(), popId: null, feedTab: "all", momentsTab: "all",
+  sel: null, asking: false, draftsShown: null };
 try { S.feedTab = localStorage.getItem("tl.feedTab") || "all"; S.momentsTab = localStorage.getItem("tl.momentsTab") || "all"; } catch {}
 
 // ---- tabs -------------------------------------------------------------------------
@@ -473,6 +511,7 @@ async function pollStatus() {
     updateWaitNote();
     updatePauseBtn();
     updateFinalizeBtn();
+    renderComposers();
   } catch (e) { /* server restarting */ }
 }
 
@@ -488,8 +527,14 @@ function renderPicker(st) {
   if (document.activeElement !== m) m.value = c.provider === "local" ? "local" : c.model;
   if (document.activeElement !== e) e.value = c.effort;
   e.hidden = c.provider === "local";
-  m.title = st.cloud_credentials ? "Model for the final pass, questions and escalations"
+  m.title = st.cloud_credentials ? "Model for Finalize and for your requests. “Local model” keeps everything on this machine"
     : "No Anthropic credentials (set ANTHROPIC_API_KEY in .env): the local model answers";
+}
+/** The selected Claude model's name, for the buttons that send to it. */
+function modelLabel() {
+  const st = S.status, id = st && st.choice && st.choice.model;
+  const m = st && st.models && st.models.find((x) => x.id === id);
+  return m ? m.label : (id || "Claude");
 }
 async function saveChoice() {
   const m = $("modelSel").value, c = S.status.choice;
@@ -498,6 +543,8 @@ async function saveChoice() {
   try { await api("/api/choice", choice); } catch (e) { alert(e.message); }
   document.activeElement.blur();
   await pollStatus();
+  await refresh().catch(() => {});  // "Local model" changes who does this lesson's work
+  updateFinalizeBtn(); renderComposers();
 }
 $("modelSel").onchange = saveChoice;
 $("effortSel").onchange = saveChoice;
@@ -585,6 +632,7 @@ async function openSession(id) {
   if (!id) return;
   S.id = id; S.lastSeg = 0; S.data = null;
   showWarning("");
+  setSel(null);
   $("liveTranscript").innerHTML = "";
   $("exportMd").href = "/api/report.md?id=" + encodeURIComponent(id);
   await refresh();
@@ -597,11 +645,13 @@ async function refresh() {
   const d = await api(`/api/session?id=${encodeURIComponent(S.id)}` + (first ? "" : `&seg=${S.lastSeg}`));
   if (first) { S.data = d; } else {
     S.data.segments.push(...d.segments);
-    for (const k of ["speakers", "items", "windows", "marks", "labels", "summary", "final", "notes", "debrief", "qa", "cloud", "meta"]) S.data[k] = d[k];
+    for (const k of ["speakers", "items", "windows", "marks", "labels", "summary", "digests", "final", "notes", "debrief", "qa", "cloud", "meta"]) S.data[k] = d[k];
   }
   if (d.segments.length) S.lastSeg = d.segments[d.segments.length - 1].id;
   renderDuring(d.segments, first);
   updateSpend();
+  renderCloudControl();
+  renderComposers();
 }
 
 // ---- speakers ---------------------------------------------------------------------
@@ -637,11 +687,11 @@ const KIND = { claim: "Claim", ask: "Ask", quote: "Quote", takeaway: "Takeaway",
 const TABS = [["all", "All"], ["claim", "Claims"], ["question", "Questions"], ["quote", "Quotes"], ["hook", "Hooks & takeaways"]];
 const tabOf = (k) => (k === "ask" || k === "question") ? "question" : (k === "takeaway" || k === "hook") ? "hook" : k;
 const EMPTY_FEED = {
-  all: "Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.",
-  claim: "No claims yet — they appear as the LLM digests the talk.",
-  question: "No questions recorded yet.",
+  all: "Notable quotes and claims appear here roughly every ten minutes, as the local model updates the summary.",
+  claim: "No claims yet — they appear as the local model digests the talk.",
+  question: "No questions recorded.",
   quote: "No quotes recorded yet.",
-  hook: "No hooks or takeaways yet — press “Ask Claude” on a claim, question or quote.",
+  hook: "No hooks or takeaways.",
 };
 /** Build the kind sub-tabs with counts; kinds with no items are hidden. */
 function subTabs(el, items, current, onPick) {
@@ -688,13 +738,6 @@ function itemEl(it) {
   });
   for (const [l, t] of [["useful", "Useful"], ["not_useful", "Not for me"]].concat(it.kind === "hook" || it.kind === "question" ? [["used", "I used this"]] : []))
     add(t, async () => { await api("/api/label", { id: S.id, item: it.id, label: label === l ? "" : l }); await refresh(); renderAfter(true); }, label === l);
-  if (["claim", "ask", "quote"].includes(it.kind) && !it.escalated && S.status && S.status.cloud) {
-    const b = add("Ask Claude", async () => {
-      b.disabled = true; b.textContent = "Asking Claude…";
-      try { await api("/api/escalate", { id: S.id, item: it.id }); await refresh(); }
-      catch (e) { b.textContent = e.message; }
-    });
-  }
   return d;
 }
 
@@ -734,14 +777,19 @@ function renderDuring(newSegs, full) {
   renderSpeakers();
   renderDigest();
   renderFeed();
+  renderDrafts();
+  const m = S.data.meta;
   const pending = S.data.windows.filter((w) => w.status !== "done").length;
-  $("dInfo").textContent = `${S.data.windows.length} windows` + (pending ? `, ${pending} waiting for the local model` : "");
+  $("dInfo").textContent = m.route === "claude"
+    ? "Nothing goes to Claude until you ask or finalize."
+    : `On this machine: ${m.route_why}.` + (pending ? ` ${pending} of ${S.data.windows.length} windows waiting for the local model.` : "");
   // Transcript: append new segments (turns grouped by speaker).
   const box = $("liveTranscript");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   if (full) box.innerHTML = "";
   if (full && !newSegs.length) box.innerHTML = `<p class="empty">Waiting for speech.</p>`;
   appendTurns(box, newSegs);
+  if (full) markSel();
   if (atBottom || full) box.scrollTop = box.scrollHeight;
 }
 
@@ -764,6 +812,114 @@ function appendTurns(box, segs) {
     turn.querySelector("p").appendChild(span);
   }
 }
+/** The transcript with each local summary after the last segment it covers. */
+function appendWithSummaries(box, segs, digests) {
+  const ds = [...(digests || [])].sort((a, b) => a.t_end - b.t_end);
+  const add = (x) => {
+    const p = document.createElement("div");
+    p.className = "stretch-summary";
+    p.innerHTML = `<b>Summary at ${ts(x.t_end)}:</b> ${esc(x.summary)}`;
+    box.appendChild(p);
+  };
+  let i = 0;
+  for (const s of segs) {
+    while (i < ds.length && s.t0 >= ds[i].t_end) add(ds[i++]);
+    appendTurns(box, [s]);
+  }
+  while (i < ds.length) add(ds[i++]);
+}
+
+// ---- highlight and comment: requests to Claude start here ---------------------------
+// A highlight in either transcript stays (marked in the text) when the browser's own
+// selection collapses, until it is cleared or used, so you can go and write the comment.
+function setSel(v) {
+  S.sel = v;
+  if (!v) window.getSelection()?.removeAllRanges();
+  markSel();
+  renderComposers();
+  if (v) { setExact($("rmFrom"), v.t0); setExact($("rmTo"), v.t1); }
+  else { setExact($("rmFrom"), null); setExact($("rmTo"), null); }
+}
+function markSel() {
+  const picked = new Set(S.sel ? S.sel.ids : []);
+  for (const box of [$("liveTranscript"), $("fullTranscript")])
+    for (const el of box.querySelectorAll(".seg")) el.classList.toggle("sel", picked.has(+el.id.slice(4)));
+}
+function captureSel() {
+  const sel = window.getSelection();
+  if (!S.data || !sel || sel.isCollapsed || !sel.rangeCount) return;
+  const node = sel.getRangeAt(0).commonAncestorContainer;
+  const box = (node.nodeType === 1 ? node : node.parentElement)?.closest(".transcript");
+  if (!box) return;
+  const ids = [...box.querySelectorAll(".seg")].filter((el) => sel.containsNode(el, true)).map((el) => +el.id.slice(4));
+  const picked = new Set(ids);
+  const segs = S.data.segments.filter((s) => picked.has(s.id));
+  if (!segs.length) return;
+  setSel({ ids, t0: Math.min(...segs.map((s) => s.t0)), t1: Math.max(...segs.map((s) => s.t1)) });
+}
+let selTimer = null;
+document.addEventListener("selectionchange", () => { clearTimeout(selTimer); selTimer = setTimeout(captureSel, 200); });
+
+const COMPOSERS = [
+  { sel: "dSel", clear: "dSelClear", text: "dComment", btn: "dAsk", err: "dAskErr" },
+  { sel: "qaSel", clear: "qaSelClear", text: "qaInput", btn: "qaAsk", err: "qaErr" },
+];
+/** The composers name where a request would go, and wait for a highlight or a comment. */
+function renderComposers() {
+  const m = S.data && S.data.meta;
+  const claude = m && m.route === "claude";
+  for (const c of COMPOSERS) {
+    $(c.sel).textContent = S.sel ? `Highlighted ${ts(S.sel.t0)}–${ts(S.sel.t1)}.` : "Highlight a passage in the transcript and/or write a comment.";
+    $(c.clear).hidden = !S.sel;
+    if (S.asking) continue;
+    const b = $(c.btn);
+    b.disabled = !m || !(S.sel || $(c.text).value.trim());
+    b.textContent = claude ? `Ask ${modelLabel()}` : "Ask the local model";
+    b.title = claude ? "Sends the whole transcript and this request" : (m ? m.route_why || "" : "");
+  }
+}
+async function sendRequest(c) {
+  const comment = $(c.text).value.trim();
+  if (!S.id || S.asking || !(comment || S.sel)) return;
+  const body = { id: S.id, comment };
+  if (S.sel) { body.t0 = S.sel.t0; body.t1 = S.sel.t1; }
+  S.asking = true;
+  for (const x of COMPOSERS) $(x.btn).disabled = true;
+  $(c.btn).textContent = "Thinking…";
+  $(c.err).textContent = "";
+  try {
+    const r = await api("/api/ask", body);
+    $(c.text).value = "";
+    S.asking = false;
+    setSel(null);
+    showWarning(r.warning);
+    await pollStatus(); await refresh(); renderAfter();
+  } catch (e) { $(c.err).textContent = e.message; }
+  S.asking = false;
+  renderComposers();
+}
+for (const c of COMPOSERS) {
+  $(c.btn).onclick = () => sendRequest(c);
+  $(c.clear).onclick = () => setSel(null);
+  $(c.text).addEventListener("input", renderComposers);
+  $(c.text).addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendRequest(c); });
+}
+/** One request and its answer. A long highlight stays folded under the comment. */
+function qaHtml(t) {
+  const m = /^Highlighted passage:\n([\s\S]*?)\n(?:\n([\s\S]*))?$/.exec(t.question);
+  const q = m
+    ? `<details class="small"><summary>Highlighted passage</summary><div style="white-space:pre-wrap">${esc(m[1])}</div></details>${m[2] ? `<div class="q">${esc(m[2])}</div>` : ""}`
+    : `<div class="q">${esc(t.question)}</div>`;
+  return `<div class="qa">${q}<div class="a">${withTimes(t.answer)}</div><div class="muted small">${esc(t.model)}</div></div>`;
+}
+/** Replies in the During tab, newest first; redrawn only when there is a new one. */
+function renderDrafts() {
+  const qa = S.data.qa || [], box = $("drafts"), key = `${S.id}:${qa.length}`;
+  if (S.draftsShown === key) return;
+  S.draftsShown = key;
+  box.hidden = !qa.length;
+  box.innerHTML = qa.length ? `<h2>Your requests</h2>` + [...qa].reverse().map(qaHtml).join("") : "";
+}
 
 // ---- during actions ---------------------------------------------------------------
 $("dMark").onclick = async () => {
@@ -772,27 +928,21 @@ $("dMark").onclick = async () => {
   $("dNote").value = "";
   $("dInfo").textContent = `Marked ${ts(r.t)}`;
 };
-$("dQuestion").onclick = async () => {
-  if (!S.id) return;
-  const box = $("drafts"), b = $("dQuestion");
-  b.disabled = true; box.hidden = false; box.innerHTML = `<p class="muted">Drafting from the last few minutes…</p>`;
-  try {
-    const qs = await api("/api/question", { id: S.id });
-    box.innerHTML = `<h2>Questions you could ask</h2>` + (qs.length ? qs.map((q) =>
-      `<div class="q">${esc(q.question)}</div><div class="muted small">To ${esc(q.to)}${q.why ? " · " + esc(q.why) : ""}</div>`).join("<hr style='border:0;border-top:1px solid var(--line)'>") : `<p class="empty">No question came out of this part of the talk.</p>`);
-    await refresh();
-  } catch (e) { box.innerHTML = `<p class="error">${esc(e.message)}</p>`; }
-  b.disabled = false;
-};
 
 // ---- digest panel: current summary, countdown, manual trigger -----------------------
+// Only the local model digests: while Claude is in reach there is no running summary
+// (one written earlier in the lesson, when it wasn't, stays visible).
 function renderDigest() {
   const d = S.data; if (!d) return;
+  const claude = d.meta && d.meta.route === "claude";
+  $("dDigestPanel").hidden = claude && !d.summary;
+  $("dDigestNow").hidden = claude;
+  $("dFeedBox").hidden = claude && !d.items.length;
   const interval = (d.meta && d.meta.digest_secs) || 600;
   $("dSummaryText").textContent = d.summary
     || `(nothing yet — the first digest runs about ${Math.round(interval / 60)} minutes in; press “Digest now” to force it)`;
   const cd = $("dCountdown");
-  if (!S.status || !S.status.live || !S.status.live.running) { cd.textContent = ""; return; }
+  if (claude || !S.status || !S.status.live || !S.status.live.running) { cd.textContent = ""; return; }
   const pending = d.windows.filter((w) => w.status !== "done");
   if (!pending.length) { cd.textContent = "waiting for the next stretch of speech"; return; }
   const pos = d.segments.length ? d.segments[d.segments.length - 1].t1 : 0;
@@ -816,28 +966,24 @@ $("dDigestNow").onclick = async () => {
 function renderAfter(force) {
   if (!S.data || (S.tab !== "after" && !force)) return;
   const d = S.data;
-  const byItem = new Map(d.items.map((i) => [i.id, i]));
   const f = d.final;
-  $("finalPanel").innerHTML = f ? `
-    <h2>Final report</h2><p>${esc(f.summary)}</p>
-    ${f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)} ${(k.item_ids || []).map((id) => byItem.get(id)).filter(Boolean).map((i) => `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>`).join(" ")}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : ""}
-    ${f.explanations?.length ? `<h3>Explained</h3><ul>${f.explanations.map((e) => `<li><b>${esc(e.topic)}:</b> ${esc(e.text)}</li>`).join("")}</ul>` : ""}
-    ${(f.keep_quotes || []).length ? `<h3>Quotes</h3>${f.keep_quotes.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<blockquote>${esc(i.text)}<footer>${esc(name(i.slot) || "?")} · <a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a></footer></blockquote>`).join("")}` : ""}
-    ${(f.keep_questions || []).length ? `<h3>Questions</h3><ul>${f.keep_questions.map((id) => byItem.get(id)).filter(Boolean).map((i) => `<li>${esc(i.text)}</li>`).join("")}</ul>` : ""}
-    ${f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
-    <p class="muted small">Reconciled by ${esc(f.written_by || "the local model")}</p>`
-    : `<h2>Not finalized yet</h2><p class="empty">${d.summary
-      ? "Paste your notes above and press Finalize: the curated summary, the recorded moments and your notes are reconciled into the final report."
-      : "Nothing to finalize: no digest ran in this session (was the local LLM server up?)."}</p>
+  $("finalPanel").innerHTML = f ? `<h2>Final report</h2>${finalHtml(f, d, true)}`
+    : `<h2>Not finalized yet</h2><p class="empty">${!d.segments.length ? "Nothing to finalize yet: no speech has been transcribed."
+      : d.meta.route === "claude"
+      ? "Press Finalize: Claude reads the whole transcript, your notes, your marked moments and what you asked, and writes the report and the questions worth asking."
+      : "Press Finalize: the local model writes the report from its summaries, the recorded moments and your notes."}</p>
     ${d.summary ? `<h3>Curated summary so far</h3><p>${esc(d.summary)}</p>` : ""}`;
   $("aNotes").value = d.notes || "";
   updateFinalizeBtn();
+  renderCloudControl();
   renderQa();
   const ranked = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind) && (i.rel.for_me ?? 0) >= 0.3)
     .sort((a, b) => b.rel.for_me - a.rel.for_me);
   const forme = dedupeQuotes(ranked).slice(0, 15);
   const fm = $("forme"); fm.innerHTML = "";
-  if (!forme.length) fm.innerHTML = `<p class="empty">Nothing scored against your profile in this session. Add a profile with <code>tl profile add</code> and run <code>tl relevance</code>.</p>`;
+  if (!forme.length) fm.innerHTML = d.items.length
+    ? `<p class="empty">Nothing scored against your profile in this session. Add a profile with <code>tl profile add</code> and run <code>tl relevance</code>.</p>`
+    : `<p class="empty">Relevance scoring runs on the local model's digests, and this session has none.</p>`;
   forme.forEach((it) => fm.appendChild(itemEl(it)));
   const tl = $("timeline"); tl.innerHTML = "";
   const pool = d.items.filter((i) => ["claim", "ask", "quote", "question", "takeaway", "hook"].includes(i.kind))
@@ -851,10 +997,51 @@ function renderAfter(force) {
   });
   const moments = mcur === "all" ? pool : pool.filter((it) => tabOf(it.kind) === mcur);
   if (moments.length) moments.forEach((it) => tl.appendChild(itemEl(it)));
-  else tl.innerHTML = `<p class="empty">${mcur === "all" ? "No notable quotes, claims or questions were recorded." : EMPTY_FEED[mcur] || "Nothing here yet."}</p>`;
+  else tl.innerHTML = `<p class="empty">${mcur === "all" ? "The local model recorded no quotes or claims here. A report by Claude carries its own." : EMPTY_FEED[mcur] || "Nothing here yet."}</p>`;
   $("marks").innerHTML = d.marks.length ? `<h2>Marked moments</h2><ul>${d.marks.map((m) => `<li><a href="#" data-t="${m.t}">${ts(m.t)}</a> ${esc(m.note || "")}</li>`).join("")}</ul>` : "";
   const ft = $("fullTranscript"); ft.innerHTML = "";
-  appendTurns(ft, d.segments);
+  appendWithSummaries(ft, d.segments, d.digests);
+  markSel();
+}
+/** A speaker's name in `d`, which may not be the selected session (the pop-up). */
+function nameIn(d, slot) {
+  if (slot === null || slot === undefined) return "Unknown";
+  const sp = d.speakers.find((s) => s.slot === slot);
+  return sp && sp.name ? sp.name : `Speaker ${slot}`;
+}
+/** A report's `at` ("mm:ss"), as a link into the transcript when `linked`. */
+function atLink(at, linked) {
+  const v = String(at || "").trim().replace(/^\[|\]$/g, "");
+  if (!v) return "";
+  const t = parseTime(v);
+  return linked && !Number.isNaN(t) ? `<a href="#" data-t="${t}">${esc(v)}</a>` : esc(v);
+}
+/** The report, questions first and the organized talk folded under them. `linked` only
+ * for the selected session, whose transcript the links can jump to. Reports from before
+ * 0.18 and local ones point at recorded items instead of carrying the text. */
+function finalHtml(f, d, linked) {
+  const byItem = new Map(d.items.map((i) => [i.id, i]));
+  const old = (ids) => (ids || []).map((id) => byItem.get(id)).filter(Boolean);
+  const itemAt = (i) => linked ? `<a href="#" data-seg="${i.segs[0]}">${ts(i.t0)}</a>` : ts(i.t0);
+  const questions = f.questions || old(f.keep_questions).map((i) => ({ text: i.text, atHtml: itemAt(i) }));
+  const qHtml = questions.map((q) => {
+    const meta = [q.to && "To " + esc(q.to), q.atHtml || atLink(q.at, linked), q.why && esc(q.why)].filter(Boolean).join(" · ");
+    return `<div class="final-q"><div class="text">${esc(q.text)}</div>${meta ? `<div class="muted small">${meta}</div>` : ""}</div>`;
+  }).join("");
+  const quotes = f.quotes
+    ? f.quotes.map((q) => ({ text: q.text, who: esc(q.who || "?"), atHtml: atLink(q.at, linked) }))
+    : old(f.keep_quotes).map((i) => ({ text: i.text, who: esc(nameIn(d, i.slot)), atHtml: itemAt(i) }));
+  const keyAt = (k) => k.at ? atLink(k.at, linked) : old(k.item_ids).map(itemAt).join(" ");
+  const organized = [
+    f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)} ${keyAt(k)}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : "",
+    f.explanations?.length ? `<h3>Explained</h3><ul>${f.explanations.map((e) => `<li><b>${esc(e.topic)}:</b> ${esc(e.text)}</li>`).join("")}</ul>` : "",
+    quotes.length ? `<h3>Quotes</h3>${quotes.map((q) => `<blockquote>${esc(q.text)}<footer>${q.who}${q.atHtml ? " · " + q.atHtml : ""}</footer></blockquote>`).join("")}` : "",
+    f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "",
+  ].join("");
+  return `<p>${esc(f.summary)}</p>
+    ${qHtml ? `<h3>Questions</h3>${qHtml}` : f.questions ? `<p class="muted">No question from this talk met the bar.</p>` : ""}
+    ${organized ? `<details${qHtml ? "" : " open"}><summary>The talk, organized</summary>${organized}</details>` : ""}
+    <p class="muted small">Written by ${esc(f.written_by || "the local model")}</p>`;
 }
 document.addEventListener("click", (e) => {
   const a = e.target.closest("a[data-seg], a[data-t]");
@@ -865,7 +1052,7 @@ document.addEventListener("click", (e) => {
   jumpTo(id);
 });
 function jumpTo(segId) {
-  const el = document.querySelector(`#fullTranscript #seg-${segId}`);
+  const el = document.querySelector(`#${S.tab === "during" ? "liveTranscript" : "fullTranscript"} #seg-${segId}`);
   if (!el) return;
   document.querySelectorAll(".seg.hl").forEach((x) => x.classList.remove("hl"));
   el.classList.add("hl"); el.scrollIntoView({ block: "center" });
@@ -899,16 +1086,49 @@ function updatePauseBtn() {
 }
 // Warn before reconciling with nothing typed: the notes are the attendee's only
 // contribution to the final report. While the session is still recording, say so:
-// finalizing a live session also stops the recording.
+// finalizing a live session also stops the recording. The label names who will write
+// the report, and why when it isn't Claude.
 function updateFinalizeBtn() {
   const b = $("aFinalize");
+  if (b.disabled) return;  // still showing what it is busy with
   const lv = S.status && S.status.live;
   const live = !!(S.id && lv && lv.running && lv.session_id === S.id);
   const empty = !$("aNotes").value.trim();
-  const base = live ? "Stop & finalize" : "Finalize";
+  const m = S.data && S.data.meta;
+  const who = !m ? "" : m.route === "claude" ? ` with ${modelLabel()}` : ` locally (${m.route_why})`;
+  const base = (live ? "Stop & finalize" : "Finalize") + who;
   b.textContent = empty ? base + " without your notes" : base;
   b.classList.toggle("live", empty);
 }
+// This lesson's own Claude setting. Allowing asks first: it is the direction that uploads.
+function renderCloudControl() {
+  const m = S.data && S.data.meta;
+  if (!m) return;
+  const o = m.cloud_override, off = m.course_offline;
+  const blocked = o === false || (o === null && off);
+  $("aCloudText").textContent = blocked ? (o === false ? "This lesson is offline." : "This lesson's course doesn't allow Claude.")
+    : o === true && off ? "Claude is allowed for this lesson, though its course doesn't allow it." : "";
+  $("aCloudText").hidden = !$("aCloudText").textContent;
+  $("aCloud").textContent = blocked ? "Allow Claude for this lesson…" : "Keep this lesson offline";
+  $("aCloudUndo").hidden = !(o === true && off);
+}
+async function setLessonCloud(allow) {
+  $("aCloudErr").textContent = "";
+  try {
+    await api("/api/session/cloud", { id: S.id, allow });
+    await refresh();
+    updateFinalizeBtn();
+  } catch (e) { $("aCloudErr").textContent = e.message; }
+}
+$("aCloud").onclick = () => {
+  const m = S.data && S.data.meta;
+  if (!m) return;
+  const blocked = m.cloud_override === false || (m.cloud_override === null && m.course_offline);
+  if (!blocked) return setLessonCloud(false);
+  if (!confirm("Allow Claude for this lesson?\n\nNothing is sent now. When you press Finalize or ask something, its whole transcript goes to Anthropic.")) return;
+  setLessonCloud(m.course_offline ? true : null);
+};
+$("aCloudUndo").onclick = () => setLessonCloud(null);
 $("aNotes").addEventListener("input", updateFinalizeBtn);
 // When the local model stood in for Claude (offline, no credentials), say so.
 function showWarning(w) { $("aWarn").hidden = !w; $("aWarn").textContent = w ? "Note: " + w + "." : ""; }
@@ -927,34 +1147,85 @@ $("aFinalize").onclick = async () => {
   await runFinalize($("aFinalize"), live ? "Stopping & compiling report…" : "Compiling report…");
   updateFinalizeBtn();
 };
-// ---- follow-up questions, under the final report ------------------------------------
+// ---- times, and the conversation under the report ----------------------------------
 const secs = (t) => t.split(":").reduce((a, x) => a * 60 + Number(x), 0);
+/** Seconds from "mm:ss", "h:mm:ss" or plain seconds; NaN for anything else. */
+const parseTime = (t) => {
+  const v = String(t).trim();
+  return /^(\d+:)?\d+:\d{2}$|^\d+(\.\d+)?$/.test(v) ? secs(v) : NaN;
+};
 /** Escaped text with [mm:ss] / [h:mm:ss] turned into links into the transcript. */
 const withTimes = (s) => esc(s).replace(/\[((?:\d+:)?\d{1,2}:\d{2})\]/g, (m, t) => `<a href="#" data-t="${secs(t)}">[${t}]</a>`);
 function renderQa() {
   const d = S.data, f = d.final;
-  $("qaPanel").hidden = !f;
-  if (!f) return;
   const qa = d.qa || [];
-  $("qaList").innerHTML = qa.map((t) => `<div class="qa"><div class="q">${esc(t.question)}</div>
-    <div class="a">${withTimes(t.answer)}</div><div class="muted small">${esc(t.model)}</div></div>`).join("");
+  $("qaList").innerHTML = qa.map(qaHtml).join("");
   const b = $("qaFinalize");
-  b.hidden = qa.length <= (f.qa_turns || 0);
+  // Without a report, plain Finalize already folds the conversation in.
+  b.hidden = !f || qa.length <= (f.qa_turns || 0);
   if (!b.disabled) b.textContent = "Finalize conversation";
 }
-$("qaAsk").onclick = async () => {
-  const q = $("qaInput").value.trim();
-  if (!q || !S.id) return;
-  const b = $("qaAsk"); b.disabled = true; b.textContent = "Thinking…"; $("qaErr").textContent = "";
+// ---- seek, and removing part of the transcript --------------------------------------
+function seekTo() {
+  const t = parseTime($("aSeek").value);
+  $("aSeekErr").textContent = "";
+  if (Number.isNaN(t)) { $("aSeekErr").textContent = "Use mm:ss or h:mm:ss."; return; }
+  const segs = (S.data && S.data.segments) || [];
+  if (!segs.length) { $("aSeekErr").textContent = "No transcript yet."; return; }
+  jumpTo((segs.filter((x) => x.t0 <= t).pop() || segs[0]).id);
+}
+$("aSeekGo").onclick = seekTo;
+$("aSeek").onkeydown = (e) => { if (e.key === "Enter") seekTo(); };
+// A highlight fills the fields with whole seconds but removes its exact range: rounding
+// could otherwise leave a highlighted segment behind.
+function setExact(el, v) {
+  el.value = v === null ? "" : ts(v);
+  el.dataset.text = el.value;
+  el.dataset.exact = v === null ? "" : v;
+}
+function readTime(el) {
+  const v = el.value.trim();
+  return v && v === el.dataset.text ? +el.dataset.exact : parseTime(v);
+}
+function removalSummary(r) {
+  const n = (c, one, many) => c ? `  ${c} ${c === 1 ? one : many}\n` : "";
+  return n(r.segments, "transcript segment", "transcript segments")
+    + n(r.digests, "summary", "summaries")
+    + n(r.items, "claim or quote", "claims and quotes")
+    + n(r.marks, "marked moment", "marked moments")
+    + n(r.speakers, "speaker with nothing left", "speakers with nothing left")
+    + n(r.qa, "question and answer", "questions and answers")
+    + (r.final_report ? "  the final report\n" : "")
+    + (r.debrief ? "  the debrief\n" : "")
+    + (r.audio ? "  the retained audio (the whole file)\n" : "");
+}
+$("rmGo").onclick = async () => {
+  const b = $("rmGo");
+  $("rmErr").textContent = "";
+  const from = readTime($("rmFrom"));
+  const toEmpty = !$("rmTo").value.trim();
+  const to = toEmpty ? undefined : readTime($("rmTo"));
+  if (Number.isNaN(from) || !$("rmFrom").value.trim()) { $("rmErr").textContent = "From: use mm:ss or h:mm:ss."; return; }
+  if (Number.isNaN(to)) { $("rmErr").textContent = "To: use mm:ss or h:mm:ss, or leave it empty for the end."; return; }
+  const body = { id: S.id, from };
+  if (!toEmpty) body.to = to;
+  b.disabled = true;
   try {
-    const r = await api("/api/ask", { id: S.id, question: q });
-    $("qaInput").value = "";
-    showWarning(r.warning);
-    await pollStatus(); await refresh(); renderAfter();
-  } catch (e) { $("qaErr").textContent = e.message; }
-  b.disabled = false; b.textContent = "Ask";
+    const r = await api("/api/session/remove", { ...body, dry_run: true });
+    if (!r.segments) { $("rmErr").textContent = "No transcript in that range."; return; }
+    const sent = r.cloud_calls_with_text
+      ? `\nAlready sent: ${r.cloud_calls_with_text} Claude call${r.cloud_calls_with_text === 1 ? "" : "s"} included this text. That can't be recalled.\n`
+      : "";
+    if (!confirm(`Remove ${ts(from)} to ${toEmpty ? "the end" : ts(to)} from this lesson?\n\nDeleted for good:\n${removalSummary(r)}${sent}\nThis can't be undone.`)) return;
+    await api("/api/session/remove", { ...body, dry_run: false });
+    S.data = null; S.lastSeg = 0; S.draftsShown = null;
+    setSel(null);
+    showWarning("");
+    await refresh();
+    renderAfter(true);
+  } catch (e) { $("rmErr").textContent = e.message; }
+  finally { b.disabled = false; }
 };
-$("qaInput").onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("qaAsk").click(); };
 // Fold the conversation into the report: corrections, and what needed explaining.
 $("qaFinalize").onclick = async () => {
   await runFinalize($("qaFinalize"), "Updating the report…");
@@ -1032,11 +1303,9 @@ function renderSessionPop(d) {
   const course = m.course ? ` · course <code>${esc(m.course)}</code>` : "";
   $("popBody").innerHTML = `
     <p class="muted small">${esc(fmtStarted(m.started_at))} · ${fmtDur(m.duration)} · ${d.segments.length} segments · ${d.windows.length} windows · ${d.items.length} items · ${d.speakers.length} speakers · ${esc(m.source_mode)}${course}</p>
-    ${f ? `<h3>Final report</h3><p>${esc(f.summary)}</p>
-      ${f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : ""}
-      ${f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
-      <p class="muted small">Reconciled by ${esc(f.written_by || "the local model")}</p>`
-    : `<h3>Curated summary so far</h3>${d.summary ? `<p>${esc(d.summary)}</p>` : `<p class="empty">No digest ran in this session yet — nothing to summarize.</p>`}`}
+    ${f ? `<h3>Final report</h3>${finalHtml(f, d, false)}`
+    : d.summary ? `<h3>Curated summary so far</h3><p>${esc(d.summary)}</p>`
+    : `<p class="empty">No summary yet: nothing is written until this session is finalized.</p>`}
     ${d.marks?.length ? `<h3>Marked moments</h3><ul>${d.marks.map((x) => `<li><b>${ts(x.t)}</b> ${esc(x.note || "")}</li>`).join("")}</ul>` : ""}`;
 }
 $("popClose").onclick = () => { $("pop").hidden = true; };
@@ -1051,6 +1320,8 @@ $("popTab").onclick = async () => {
   showTab("after");
 };
 // Weekly calendar of the active courses' slots. Days are ISO 1=Mon…7=Sun.
+const CAL_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const slotText = (s) => `${CAL_DAYS[((s.day - 1) % 7 + 7) % 7]} ${s.end ? `${s.start}–${s.end}` : s.start}`;
 function renderCalendar(list) {
   const cal = $("cal");
   const slots = [];
@@ -1068,7 +1339,7 @@ function renderCalendar(list) {
   const now = new Date();
   const todayIso = (now.getDay() + 6) % 7 + 1;
   const nowMin = now.getHours() * 60 + now.getMinutes();
-  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const days = CAL_DAYS;
   let html = `<span class="cal-h"></span>` + days.map((d, i) =>
     `<div class="cal-d${i + 1 === todayIso ? " today" : ""}">${d}${i + 1 === todayIso ? " ·" : ""}</div>`).join("");
   html += `<div class="cal-hours" style="height:${height}px">` +
@@ -1083,7 +1354,7 @@ function renderCalendar(list) {
       const end = s.end ? hhmm(s.end) : start + 60;
       const top = Math.max(0, (start - lo) / 60 * hourPx);
       const h = Math.max(14, Math.max(0, Math.min(end, hi) - Math.max(start, lo))) / 60 * hourPx;
-      html += `<div class="cal-block" style="top:${top}px;height:${h}px" data-slug="${esc(s.course.slug)}" title="${esc(s.course.title || s.course.slug)} — ${esc(slotText(s))}"><b>${esc(s.start)}</b> ${esc(s.course.title || s.course.slug)}</div>`;
+      html += `<div class="cal-block" style="top:${top}px;height:${h}px" data-slug="${esc(s.course.slug)}" title="${esc(s.course.title || s.course.slug)} — ${days[d - 1]} ${esc(slotText(s))}"><b>${days[d - 1]} ${esc(s.start)}</b> ${esc(s.course.title || s.course.slug)}</div>`;
     }
     if (d === todayIso && nowMin >= lo && nowMin <= hi)
       html += `<div class="cal-now" style="top:${(nowMin - lo) / 60 * hourPx}px"></div>`;
@@ -1094,7 +1365,6 @@ function renderCalendar(list) {
     b.onclick = () => { $("asCourse").value = b.dataset.slug; updateAsBtn(); };
   });
 }
-const slotText = (s) => s.end ? `${s.start}–${s.end}` : s.start;
 function renderCoursesTab() {
   const groups = S.courseGroups || [];
   const list = S.courseList || [];
@@ -1115,10 +1385,11 @@ function renderCoursesTab() {
     const lessons = lessonsBySlug.get(c.slug) || [];
     const sched = (c.schedule || []).map(slotText).join(", ");
     panel.innerHTML = `
-      <h2>${esc(c.title || c.slug)} <span class="muted small">· ${esc(c.slug)}</span>${c.active ? "" : ` <span class="chip static" title="Inactive: not auto-assigned, hidden from the calendar">inactive</span>`}
+      <h2>${esc(c.title || c.slug)} <span class="muted small">· ${esc(c.slug)}</span>${c.active ? "" : ` <span class="chip static" title="Inactive: not auto-assigned, hidden from the calendar">inactive</span>`}${c.offline ? ` <span class="chip static" title="Offline: its lessons don't go to Claude, unless one is explicitly allowed">offline</span>` : ""}
         <button class="btn" data-cren="${esc(c.slug)}" title="Rename the course (title and/or slug)">Rename…</button>
         <button class="btn" data-csched="${esc(c.slug)}" title="Weekly time slots, e.g. Mon 14:00-16:00, Wed 14:00-16:00">Schedule…</button>
-        <button class="btn" data-cact="${esc(c.slug)}" title="${c.active ? "Deactivate: no auto-assign, hidden from the calendar" : "Activate: auto-assign and show in the calendar"}">${c.active ? "Deactivate" : "Activate"}</button></h2>
+        <button class="btn" data-cact="${esc(c.slug)}" title="${c.active ? "Deactivate: no auto-assign, hidden from the calendar" : "Activate: auto-assign and show in the calendar"}">${c.active ? "Deactivate" : "Activate"}</button>
+        <button class="btn" data-coff="${esc(c.slug)}" title="${c.offline ? "Let this course's lessons go to Claude again" : "Keep this course's lessons off Claude, unless one is explicitly allowed. Applies at once, also to the lessons it already has"}">${c.offline ? "Allow Claude" : "Make offline"}</button></h2>
       <p class="muted small">${c.lessons} lesson${c.lessons === 1 ? "" : "s"} · ${c.vocabulary} preset words · ${c.speakers} speakers · ${recLabel({ recording: c.recording }).toLowerCase()}${c.languages?.length ? " · " + esc(c.languages.join(", ")) : ""}</p>
       <p class="muted small">Schedule: ${sched ? esc(sched) : "— (optional, but recommended: drives auto-assignment and the calendar)"}</p>
       ${c.urls?.length ? `<p class="small muted">Pages: ${c.urls.map((u) => `<a href="${esc(u)}">${esc(u)}</a>`).join(" · ")}</p>` : ""}`;
@@ -1149,6 +1420,13 @@ function renderCoursesTab() {
     panel.querySelector("[data-cact]").onclick = async () => {
       try {
         await api("/api/course/active", { slug: c.slug, active: !c.active });
+        await refreshCoursesData();
+      } catch (e) { $("asErr").textContent = e.message; }
+    };
+    panel.querySelector("[data-coff]").onclick = async () => {
+      if (c.offline && !confirm(`Let the lessons of ${c.title || c.slug} go to Claude again?\n\nNothing is sent now. A lesson's transcript goes to Anthropic when you press Finalize or ask something.`)) return;
+      try {
+        await api("/api/course/offline", { slug: c.slug, offline: !c.offline });
         await refreshCoursesData();
       } catch (e) { $("asErr").textContent = e.message; }
     };
@@ -1300,6 +1578,7 @@ async function checkAutoCourse() {
     if (r.course && !$("lCourse").value) {
       $("lCourse").value = r.course.slug;
       renderCourse(r.course);
+      updateLCloud(r.course);
       const lang = (r.course.languages || [])[0];
       if (lang && [...$("lLang").options].some((o) => o.value === lang)) $("lLang").value = lang;
       el.hidden = false;
@@ -1312,8 +1591,10 @@ async function checkAutoCourse() {
 $("pCourseSel").onchange = async (e) => {
   const slug = e.target.value;
   $("pSlugRow").hidden = !!slug;
+  $("pCloud").disabled = $("pHooks").disabled = false;
   if (!slug) return;
   const c = await api("/api/course?slug=" + encodeURIComponent(slug));
+  $("pCloud").disabled = $("pHooks").disabled = !!c.offline;  // the server enforces it too
   $("pSlug").value = c.slug;
   $("pTitle").value = c.title || "";
   $("pUrls").value = (c.urls || []).join("\n");
@@ -1343,13 +1624,21 @@ $("lCourse").onchange = async (e) => {
   const slug = e.target.value;
   if (!slug) {
     S.course = null; $("lSpeakersBox").hidden = true; renderLCourseInfo(null);
-    $("lAckRow").hidden = true; return;
+    $("lAckRow").hidden = true; updateLCloud(null); return;
   }
   const c = await api("/api/course?slug=" + encodeURIComponent(slug));
   renderCourse(c);
+  updateLCloud(c);
   const lang = (c.languages || [])[0];
   if (lang && [...$("lLang").options].some((o) => o.value === lang)) $("lLang").value = lang;
 };
+// An offline course swaps "keep offline" for the explicit "allow it anyway", unticked.
+function updateLCloud(course) {
+  const off = !!(course && course.offline);
+  $("lNoCloudRow").hidden = off;
+  $("lAllowRow").hidden = !off;
+  if (off) $("lNoCloud").checked = false; else $("lAllowCloud").checked = false;
+}
 // The session's date is automatic: it is the start time recorded when listening begins.
 function renderLDate() {
   $("lDate").textContent = "Date: " + new Date().toISOString().slice(0, 10) + " (set automatically when the session starts)";
@@ -1362,7 +1651,9 @@ $("lStart").onclick = async () => {
     const r = await api("/api/live/start", { course: $("lCourse").value, title: $("lTitle").value,
       notes: $("lNotes").value, speakers,
       language: $("lLang").value,
-      keep_audio: $("lKeep").checked, no_cloud: $("lNoCloud").checked, rules_ack: $("lAck").checked });
+      keep_audio: $("lKeep").checked, no_cloud: $("lNoCloud").checked, allow_cloud: $("lAllowCloud").checked,
+      rules_ack: $("lAck").checked });
+    $("lAllowCloud").checked = false;  // a consent for this lesson, not the next one
     if (r.course_auto) {
       $("lAuto").hidden = false;
       $("lAuto").textContent = `Auto-assigned to ${r.course_auto.slug} (${r.course_auto.slot}) — change the course in the Before tab and restart if wrong.`;
@@ -1453,7 +1744,8 @@ $("ivGo").onclick = async () => {
   await loadSessions(S.status?.live?.session_id);
   await loadCourses();
   setInterval(pollStatus, 2000);
-  setInterval(() => { if (S.id && (S.tab === "during" || S.status?.live?.running)) refresh().catch(() => {}); }, 2500);
+  // The After tab too: its Finalize button names who would write the report right now.
+  setInterval(() => { if (S.id && (S.tab === "during" || S.tab === "after" || S.status?.live?.running)) refresh().catch(() => {}); }, 2500);
 })();
 </script>
 </body>

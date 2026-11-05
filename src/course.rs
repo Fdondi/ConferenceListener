@@ -221,6 +221,9 @@ pub struct Course {
     /// Inactive courses are not auto-assigned and are hidden from the calendar.
     #[serde(default = "default_active")]
     pub active: bool,
+    /// Lessons in this course never go to Claude, unless a lesson explicitly allows it
+    /// (`session.cloud_override`).
+    pub offline: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -242,6 +245,7 @@ impl Default for Course {
             vocabulary: Vec::new(),
             schedule: Vec::new(),
             active: true,
+            offline: false,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -335,6 +339,14 @@ impl Course {
     /// calendar) or inactive (neither).
     pub fn set_active(&mut self, cfg: &Config, active: bool) -> Result<()> {
         self.active = active;
+        self.touch();
+        self.save(cfg)
+    }
+
+    /// Keep this course's lessons away from Claude (or stop doing so). Applies to its past
+    /// lessons too: the flag is read when a call is about to be made.
+    pub fn set_offline(&mut self, cfg: &Config, offline: bool) -> Result<()> {
+        self.offline = offline;
         self.touch();
         self.save(cfg)
     }

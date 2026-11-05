@@ -1,5 +1,6 @@
-//! Local web UI (M3): before (priming), during (live feed, speaker map, question prep,
-//! marks), after (debrief, "for me", transcript, cross-session search, export).
+//! Local web UI (M3): before (priming), during (transcript, speaker map, highlight or
+//! comment for Claude, marks), after (final report, transcript, removing part of it,
+//! cross-session search, export).
 //!
 //! A small synchronous HTTP server on localhost. POSTs must carry `X-TL: 1` (a custom
 //! header, so other web pages cannot forge requests without a CORS preflight we never
@@ -17,7 +18,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::config::Config;
 use crate::course::{self, Course};
 use crate::pipeline::{self, Analyzer, LiveOptions, LiveState};
-use crate::prime::{self, Prime, PrimeRequest};
+use crate::prime::{self, PrimeRequest};
 use crate::profile::{Corpus, Profile};
 use crate::store::Store;
 use crate::{report, search};
@@ -45,7 +46,7 @@ impl App {
     fn analyzer(&self) -> Result<Arc<Analyzer>> {
         let mut a = self.analyzer.lock().unwrap();
         if a.is_none() {
-            *a = Some(Arc::new(Analyzer::new(&self.cfg, true, true, None, None)?));
+            *a = Some(Arc::new(Analyzer::new(&self.cfg, false, true, None, None)?));
         }
         Ok(a.as_ref().unwrap().clone())
     }
@@ -287,33 +288,6 @@ fn route(
             let mid = store.add_mark(t, body["note"].as_str().unwrap_or("").trim())?;
             Ok(json!({"id": mid, "t": t}))
         }
-        (Method::Post, "/api/escalate") => {
-            let store = app.store(s(body, "id")?)?;
-            let a = app.analyzer()?;
-            let esc = a
-                .escalator()
-                .context("Claude is not available: set ANTHROPIC_API_KEY, or pick a Claude model in the header")?;
-            let ids = esc.escalate_item(
-                &store,
-                body["item"].as_i64().context("missing item")?,
-                "you asked for it",
-            )?;
-            Ok(json!({"items": ids}))
-        }
-        (Method::Post, "/api/question") => {
-            let id = s(body, "id")?;
-            let store = app.store(id)?;
-            let a = app.analyzer()?;
-            let esc = a
-                .escalator()
-                .context("Claude is not available: set ANTHROPIC_API_KEY, or pick a Claude model in the header")?;
-            let snap = app.live.snapshot();
-            let at = body["t"]
-                .as_f64()
-                .or((snap.running && snap.session_id.as_deref() == Some(id))
-                    .then_some(snap.position));
-            Ok(json!(esc.prep_question(&store, at)?))
-        }
         (Method::Post, "/api/debrief") => {
             let store = app.store(s(body, "id")?)?;
             let a = app.analyzer()?;
@@ -334,12 +308,10 @@ fn route(
             store.set_manual_notes(body["notes"].as_str().unwrap_or(""))?;
             Ok(json!({"ok": true}))
         }
-        // The final pass: reconcile the curated summary and the manual notes. `notes`
-        // (optional) replaces the stored notes first. Finalizing the session that is
-        // still live ends the lecture: the mic stops capturing immediately, but the
-        // summary is not held back — the pipeline drains and digests the tail in the
-        // background (the store is WAL, so the concurrent writes are safe) and its
-        // end-of-session report render includes the final report stored here.
+        // The final pass, by Claude when `cloud::route` allows and otherwise the local LLM.
+        // `notes` (optional) replaces the stored notes first. Finalizing the session that
+        // is still live ends the lecture: the mic stops capturing immediately, and
+        // finalize waits for the pipeline to drain, so the report covers the whole talk.
         (Method::Post, "/api/finalize") => {
             let id = s(body, "id")?;
             let notes = body["notes"].as_str().map(str::to_string);
@@ -350,11 +322,39 @@ fn route(
             let path = app.session_path(id)?;
             crate::finalize::finalize(&app.cfg, &path, notes.as_deref(), true)
         }
-        // A follow-up question about the talk (After tab, under the final report).
-        // Finalizing again folds the conversation into the report.
+        // A request about the talk, during it or after: a highlighted passage (`t0`, `t1`),
+        // a `comment`, or both. Finalizing folds the conversation into the report.
         (Method::Post, "/api/ask") => {
             let path = app.session_path(s(body, "id")?)?;
-            crate::ask::ask(&app.cfg, &path, s(body, "question")?, true)
+            let comment = body["comment"].as_str().unwrap_or("");
+            let passage = body["t0"].as_f64().zip(body["t1"].as_f64());
+            crate::ask::ask(&app.cfg, &path, comment, passage, true)
+        }
+        // This lesson's Claude setting: `allow` true (even if its course is offline), false
+        // (offline), or null (follow the course).
+        (Method::Post, "/api/session/cloud") => {
+            let store = app.store(s(body, "id")?)?;
+            let allow = match body.get("allow") {
+                Some(Value::Bool(b)) => Some(*b),
+                Some(Value::Null) => None,
+                _ => bail!("allow must be true, false or null"),
+            };
+            store.set_cloud_override(allow)?;
+            Ok(json!({"ok": true, "cloud_override": allow}))
+        }
+        // Remove part of the transcript and everything derived from it. `to` absent means
+        // up to the end. Nothing changes unless `dry_run` is explicitly false.
+        (Method::Post, "/api/session/remove") => {
+            let id = s(body, "id")?;
+            let snap = app.live.snapshot();
+            if snap.running && snap.session_id.as_deref() == Some(id) {
+                bail!("this session is still recording: stop it first");
+            }
+            let path = app.session_path(id)?;
+            let from = body["from"].as_f64().context("missing from (seconds)")?;
+            let dry_run = body["dry_run"].as_bool().unwrap_or(true);
+            let r = crate::removal::remove_range(&app.cfg, &path, from, body["to"].as_f64(), dry_run)?;
+            Ok(serde_json::to_value(r)?)
         }
         // The header's model picker: Claude Haiku / Sonnet / Opus and effort, or the
         // local LLM. Applies from the next call, also inside a running session.
@@ -395,16 +395,8 @@ fn route(
                     "message": "nothing new since the last digest; waiting for the next stretch of speech"
                 }));
             }
-            let meta = store.session()?;
-            let prime: Option<Prime> = serde_json::from_value(meta.event_meta).ok();
-            // Digests write confident mistranscription corrections back into the
-            // lesson's course preset.
-            let course = meta
-                .course
-                .as_deref()
-                .and_then(|slug| crate::course::Course::load(&app.cfg, slug).ok().flatten());
             crate::model_servers::ensure_for_work()?;
-            let analyzer = Analyzer::new(&app.cfg, true, true, prime, course)?;
+            let analyzer = Analyzer::for_session(&app.cfg, &store)?;
             if analyzer.llm.is_none() {
                 bail!("llama-server not reachable at {}", app.cfg.llm.url);
             }
@@ -454,6 +446,8 @@ fn route(
         // These are per-course; sessions never re-enter them.
         (Method::Post, "/api/course/prepare") => {
             let slug = s(body, "slug")?.trim().to_string();
+            // An offline course stays off Claude here too, whatever the ticks say.
+            let offline = Course::load(&app.cfg, &slug)?.is_some_and(|c| c.offline);
             let req = PrimeRequest {
                 title: body["title"]
                     .as_str()
@@ -467,9 +461,10 @@ fn route(
                 // The vocabulary tally is kept under the course slug.
                 tag: Some(slug.clone()),
                 course: Some(slug.clone()),
-                cloud_hooks: body["cloud_hooks"].as_bool().unwrap_or(false),
+                cloud_hooks: !offline && body["cloud_hooks"].as_bool().unwrap_or(false),
             };
-            let use_cloud = body["cloud"].as_bool().unwrap_or(app.cfg.priming.use_cloud);
+            let use_cloud =
+                !offline && body["cloud"].as_bool().unwrap_or(app.cfg.priming.use_cloud);
             let mut p = if use_cloud {
                 let c = crate::cloud::CloudClient::require(&app.cfg)?;
                 prime::prime(&app.cfg, &c, &req)?
@@ -622,6 +617,18 @@ fn route(
             tracing::info!("course {slug}: active = {active}");
             Ok(json!({"course": c}))
         }
+        // Mark a course offline: its lessons never go to Claude, unless one is explicitly
+        // allowed. Applies at once, also to the lessons it already has.
+        (Method::Post, "/api/course/offline") => {
+            let slug = s(body, "slug")?.trim().to_string();
+            let offline = body["offline"].as_bool().context("missing offline (bool)")?;
+            let mut c = Course::load(&app.cfg, &slug)?.with_context(|| {
+                format!("no course {slug:?} in {}", app.cfg.storage.courses_dir.display())
+            })?;
+            c.set_offline(&app.cfg, offline)?;
+            tracing::info!("course {slug}: offline = {offline}");
+            Ok(json!({"course": c}))
+        }
         // Start a lesson. The course supplies everything per-course (pages, recording
         // rules, vocabulary, speaker list); the session adds only its date
         // (automatic), an optional title, notes, and the speakers present today —
@@ -692,6 +699,7 @@ fn route(
                     .filter(|s| !s.is_empty()),
                 keep_audio: body["keep_audio"].as_bool().unwrap_or(false),
                 no_cloud: body["no_cloud"].as_bool().unwrap_or(false),
+                allow_cloud: body["allow_cloud"].as_bool().unwrap_or(false),
                 ..Default::default()
             };
             start_live(app, opts)?;
@@ -836,10 +844,25 @@ fn session_json(app: &App, id: &str, after_seg: Option<i64>) -> Result<Value> {
         .map(|s| json!({"id": s.id, "slot": s.slot, "t0": s.t_start, "t1": s.t_end, "text": s.text, "overlap": s.overlap}))
         .collect();
     let (spent, _) = store.cloud_spend(None)?;
+    // Who would do this lesson's work now, and why not Claude. A setting it can't read
+    // counts as local, like the call itself would.
+    let (route, route_why) = match crate::cloud::route(&app.cfg, &store) {
+        Ok(crate::cloud::Route::Claude) => ("claude", None),
+        Ok(crate::cloud::Route::Local(why)) => ("local", Some(why)),
+        Err(e) => ("local", Some(format!("{e:#}"))),
+    };
+    let course_offline = meta.course.as_deref().is_some_and(|slug| {
+        Course::load(&app.cfg, slug)
+            .ok()
+            .flatten()
+            .is_none_or(|c| c.offline)
+    });
     Ok(json!({
         "meta": {"id": meta.id, "title": meta.title, "source_mode": meta.source_mode, "started_at": meta.started_at,
                  "duration": meta.duration_secs, "language": meta.language, "course": meta.course,
-                 "event": meta.event_meta, "digest_secs": app.cfg.digest.secs},
+                 "event": meta.event_meta, "digest_secs": app.cfg.digest.secs,
+                 "route": route, "route_why": route_why,
+                 "cloud_override": store.cloud_override()?, "course_offline": course_offline},
         "speakers": speakers,
         "segments": segs,
         "items": items,
@@ -847,6 +870,7 @@ fn session_json(app: &App, id: &str, after_seg: Option<i64>) -> Result<Value> {
         "marks": store.marks()?,
         "labels": store.labels()?,
         "summary": store.latest_summary()?,
+        "digests": store.digests()?,
         "final": store.final_report()?,
         "notes": store.manual_notes()?,
         "debrief": store.debrief()?,

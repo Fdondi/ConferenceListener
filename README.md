@@ -11,7 +11,7 @@ Local-first listener for talks, panels and round tables. See [`talk-listener-pla
 | M2 Profile and relevance | `tl profile …`, "For me" ranking, `tl relevance`, `tl eval relevance` |
 | M3 Live mode | `tl live` (microphone) and the local web UI (`tl serve`) |
 | M4 Priming | `tl prime`: event pages → speakers, recording rules, who-to-talk-to shortlist |
-| M5 Claude escalation | takeaways and hooks for hits, `tl question`, budget and call log |
+| M5 Claude on request | Opus at Finalize and when you highlight or comment; budget and call log |
 | M7 Curated sessions | ~10-min digests replace per-window spam; manual notes + `tl finalize` reconcile the final report |
 | M6 Multilingual and polish | language routing and ID, overlap flags, cross-session search, speaker-map editing in the UI |
 
@@ -19,17 +19,27 @@ Local-first listener for talks, panels and round tables. See [`talk-listener-pla
 audio file ─ffmpeg─┐                       ┌─ en: Nemotron-3 diarization + multitalker Parakeet (per-speaker streams)
 microphone ─pw-record┴→ 16 kHz PCM → router ┤
                                             └─ other: Nemotron 3.5 multilingual ASR + Nemotron-3 diarization, merged by time
-  → speaker-attributed segments → SQLite (FTS5) → windows → ~10-minute spans
-  → Qwen3-4B on llama-server (Vulkan iGPU), per span: update the curated summary, emit
-    at most 2 quotes, 2 claims and 2 questions worth keeping (0 is a good answer)
-  → relevance: Qwen3-Embedding similarity to my profile, then Qwen3-4B theme scores
-  → hits → Claude (optional): takeaway, hook, question drafts
-  → after the talk: paste your manual notes → `tl finalize` / the UI's Finalize button
-    reconciles summary + moments + notes into the final report
+  → speaker-attributed segments → SQLite (FTS5) → windows
+  → highlight a passage and/or comment → Claude answers (`tl ask` / the UI)
+  → Finalize → Claude reads everything and writes the report and the questions worth asking
   → Markdown report + web UI on localhost
+
+  only when Claude is forbidden or unreachable, every ~10 minutes:
+  → Qwen3-4B on llama-server (Vulkan iGPU), from the last summary + the new stretch: update
+    the summary, keep at most 2 quotes and 2 claims (0 is a good answer)
+  → relevance: Qwen3-Embedding similarity to my profile, then Qwen3-4B theme scores
+  → Finalize writes the report locally, from the summaries, moments and your notes
 ```
 
-Audio never leaves the machine and is not stored unless you ask (`--keep-audio`). The local models do all transcription and analysis. Claude only receives text: transcript excerpts, extracted items, your profile, and public event pages. It is called only when you have credentials and either a hit occurs or you ask. Every call and its cost is logged.
+Audio never leaves the machine and is not stored unless you ask (`--keep-audio`). Transcription is always local. Claude only receives text, and only when you ask for it: pressing Finalize, sending a highlight or comment, or the explicit Claude options for priming, the profile, `tl escalate` and `tl debrief`. Nothing is sent automatically during a talk. Every call and its cost is logged.
+
+**Who does the work** is decided per call:
+- **Claude allowed and reachable:** only transcription runs. The local LLM and the embedding server stay off, so there is no running summary or relevance scoring, and speakers stay unnamed until you rename them or Finalize names them.
+- **Otherwise:** the local LLM starts, digests every ~10 minutes and writes the report at Finalize. If the network returns, digests stop and Finalize uses Claude. A report written locally is replaced by pressing Finalize again later.
+
+Reachable means `GET /v1/models` really succeeded in the last 30 seconds, so a captive portal or a bad key counts as unreachable.
+
+**Offline lessons.** A course can be marked offline (Courses tab, or `tl course <slug> --offline`), and so can one lesson (Before and After tabs, or `--no-cloud`). A lesson that isn't allowed never reaches Claude; the check sits on the path all session calls share. To use Claude for one lesson of an offline course, tick the explicit "allow" in the Before tab, use the After tab's button, or pass `--allow-cloud`. Moving a lesson between courses takes effect at once. `--no-cloud` on `tl finalize` and `tl ask` applies to that one command. A lesson whose course file is missing or unreadable doesn't go to Claude either, until you allow it.
 
 ## Setup
 
@@ -47,7 +57,7 @@ Skip optional downloads with `SKIP_EMBED=1` (no relevance scoring) or `SKIP_ML=1
 
 `tl` starts those two servers when a command needs them and they are not already listening. If `tl` started them, it stops them after a successful finalize (`tl finalize` or the UI's Finalize button), and also after 30 minutes with no LLM or embedding request. Servers you started with `scripts/start-servers.sh` keep running until you stop them.
 
-The LLM's context and KV cache type are set by `ctx_size`, `parallel` and `kv_cache` under `[llm]`. The two selectors next to "Local LLM" in the web UI header change them while `tl` runs; the choice is saved in `data/llm-server.json`. A server `tl` started restarts with the new settings once no request is running on it, which takes a few seconds and loses its prompt caches. A digest in progress is never cut off. `kv_cache = "q8_0"` halves the KV memory with negligible quality loss, which matters on the 680M: its "VRAM" is a 4 GB slice of system RAM, and it spills into shared RAM beyond that. Each slot needs at least `[digest] compact_tokens` + 2500 tokens. For a server started by the script, set `LLM_CTX`, `LLM_PARALLEL` and `LLM_KV` instead.
+The LLM's context and KV cache type are set by `ctx_size`, `parallel` and `kv_cache` under `[llm]`. The two selectors next to "Local LLM" in the web UI header change them while `tl` runs; the choice is saved in `data/llm-server.json`. A server `tl` started restarts with the new settings once no request is running on it, which takes a few seconds and loses its prompt caches. A digest in progress is never cut off. `kv_cache = "q8_0"` halves the KV memory with negligible quality loss, which matters on the 680M: its "VRAM" is a 4 GB slice of system RAM, and it spills into shared RAM beyond that. Each slot needs at least 6100 tokens. For a server started by the script, set `LLM_CTX`, `LLM_PARALLEL` and `LLM_KV` instead.
 
 ### Installing `tl`
 
@@ -68,9 +78,9 @@ With the alias, file arguments resolve relative to the project directory, so giv
 
 To change any setting, copy `config.example.toml` to `config.toml`. Global flags `--threads`, `--max-speakers`, `--latency` and `--llm-url` override the file.
 
-For Claude, set `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`, or log in with `ant auth login`); a `.env` file in the working directory is read at start. Without credentials everything still works, but there are no takeaways, hooks, question drafts or debriefs, and the final pass and follow-up questions run on the local LLM. `[cloud] enabled = false` guarantees that no call is ever made.
+For Claude, set `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`, or log in with `ant auth login`); a `.env` file in the working directory is read at start. Without credentials everything still works on the local LLM, but there are no hooks or debriefs. `[cloud] enabled = false` guarantees that no call is ever made.
 
-The model picker in the web UI header chooses **Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5** and the effort (`low` … `max`), or **Local model** (no Claude calls at all). The choice is saved in `data/cloud-choice.json`, applies from the next call (also inside a running session, and to the CLI), and overrides `[cloud] model` / `effort`. Next to it the header shows what Claude cost for the open talk and since `tl` started. When Claude is chosen but cannot be reached (offline, DNS, timeout), the final pass and follow-up questions fall back on the local LLM and say so.
+The model picker in the web UI header chooses **Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5** and the effort (`low` … `max`), or **Local model** (no Claude calls at all, including at Finalize). The choice is saved in `data/cloud-choice.json`, applies from the next call (also inside a running session, and to the CLI), and overrides `[cloud] model` / `effort`. Next to it the header shows what Claude cost for the open talk and since `tl` started. When Claude is chosen but a call fails (offline, DNS, timeout, no credit), Finalize and your requests fall back on the local LLM and say so. Each lesson has a budget, `session_budget_usd` ($2 by default); a Finalize costs about $0.20–0.40.
 
 ## Usage
 
@@ -116,8 +126,8 @@ tl serve                                              # UI only: prepare, start 
 Before capture starts, the rules are shown and you must confirm unless recording is explicitly allowed (`--yes` skips the prompt). The UI has these tabs:
 - **Before:** prepare a session and read the rules, then start listening.
 - **Profile:** the interview questions and your themes, editable (title, description, kind, weight).
-- **During:** the curated summary in a panel with a countdown to the next digest (~30 s precision, in speech time) and a **Digest now** button to run it early. Below it the live transcript (speaker-coloured), with notable quotes, claims and questions appearing as each digest closes. Hits and Claude's notes are pinned at the top. Speaker chips are click-to-rename. There are **Prep my question** and **Mark this moment** buttons.
-- **After:** a notes field for your manual notes and the **Finalize** button that reconciles them with the transcript into the final report. Under the report, **Ask about this talk**: Claude answers from the whole transcript (the local LLM from the lines matching your words), citing `[mm:ss]` moments that jump into the transcript. Once you have asked something, **Finalize conversation** updates the report with it: fixes the conversation turned up, and an **Explained** section with the background you needed. Then the "For me" ranking, moments, marks, the full transcript and a Markdown export. A **Search** tab covers all sessions.
+- **During:** the live transcript (speaker-coloured) and a box to send a request: highlight a passage and/or write a comment, and Claude answers from the whole transcript so far. A highlight with no comment drafts up to 2 questions, or says none is worth asking. Speaker chips are click-to-rename, and **Mark this moment** saves a note. When the local LLM is doing the work, this tab also has the curated summary with a countdown to the next digest and a **Digest now** button, plus quotes and claims as each digest closes.
+- **After:** a notes field for your manual notes and the **Finalize** button, which names who will write the report and why it isn't Claude when it isn't. The report opens with a short summary and up to 4 questions worth asking, with the organized talk folded under them. **Ask about this talk** works as in the During tab, before or after Finalize, citing `[mm:ss]` moments that jump into the transcript. **Finalize conversation** updates the report with what came up. Then the "For me" ranking, moments, marks, the full transcript with local summaries between its stretches, **Go to** a time, **Remove part of this transcript** and a Markdown export. A **Search** tab covers all sessions.
 
 Mark items **Useful**, **Not for me** or **I used this** to build the relevance evaluation set.
 
@@ -126,14 +136,13 @@ Mark items **Useful**, **Not for me** or **I used this** to build the relevance 
 ```sh
 tl process talk.mp4 --title "Panel: inference at scale" [--prime …] [--lang auto] [--no-cloud]
 tl process talk.wav --no-llm                               # transcript only; LLM later:
-tl extract    data/sessions/<id>.sqlite                    # (re)runs pending/failed digests (+ relevance, escalation)
+tl extract    data/sessions/<id>.sqlite                    # (re)runs pending/failed local digests (+ relevance)
 tl relevance  data/sessions/<id>.sqlite                    # re-score against the current profile
 tl escalate   data/sessions/<id>.sqlite <item id>          # Claude takeaway (+ hook) for one item
-tl question   data/sessions/<id>.sqlite [--at 1830]        # question drafts from the last 4 minutes before --at
-tl finalize   data/sessions/<id>.sqlite --notes "…"        # reconcile summary + moments + my notes → final report
-tl ask        data/sessions/<id>.sqlite what is paged attention   # follow-up question; finalize again folds the answers in
+tl finalize   data/sessions/<id>.sqlite --notes "…"        # the final report, from everything the session has
+tl ask        data/sessions/<id>.sqlite what is paged attention   # ask about a talk; finalize folds the answers in
 tl debrief    data/sessions/<id>.sqlite                    # ranked takeaways, who to talk to, follow-ups
-tl cloud-log  data/sessions/<id>.sqlite [--full]           # what was sent to Claude and what it cost
+tl cloud-log  data/sessions/<id>.sqlite [--full]           # what was sent to Claude, what it cost, how long it took
 tl search     data/sessions/<id>.sqlite speculative decoding
 tl search     all speculative decoding                     # every session
 tl sessions                                                # lessons grouped by course, with their recordings
@@ -144,16 +153,33 @@ tl eval relevance data/sessions/<id>.sqlite -k 10           # precision@10 of "f
 ```
 
 The report contains:
-- **Final** (once `tl finalize` or the UI's Finalize has run): the reconciled summary, key points, what needed explaining, the kept quotes and questions, and follow-ups.
-- **Summary:** the curated running summary (before finalization).
-- **For me:** items ranked by relevance to your profile, with the reason and the verbatim evidence.
-- **Moments:** the quotes, claims and questions the digests kept, in order.
-- **Speakers**, **Notes** (Claude takeaways and hooks), **Marked moments**, **My notes** (as pasted), **Questions after the talk** (with the answers).
-- **Transcript:** the full speaker-attributed text.
+- **Final** (once `tl finalize` or the UI's Finalize has run): the summary, the questions worth asking, then key points, what needed explaining, quotes and follow-ups.
+- **Summary:** the curated running summary (local digests, before finalization).
+- **For me:** items ranked by relevance to your profile, with the reason and the verbatim evidence (local digests only).
+- **Moments:** the quotes and claims the digests kept, in order.
+- **Speakers**, **Notes** (Claude takeaways and hooks), **Marked moments**, **My notes** (as pasted), **Questions and comments** (with the answers).
+- **Transcript:** the full speaker-attributed text, with local summaries between its stretches.
 
-Quotes and evidence are copied from stored segments; the models only point at segment ids. Hooks follow the plan's template: "*Speaker* said *A* at mm:ss; your *B* addresses it because *C*."
+In local digests, quotes and evidence are copied from stored segments; the model only points at segment ids. Hooks follow the plan's template: "*Speaker* said *A* at mm:ss; your *B* addresses it because *C*."
 
-`tl process` starts the model servers if they are not already up. If they cannot be started, the session is transcribed and its windows stay pending until `tl extract`. Without the embedding server or a profile, relevance is skipped.
+`tl process` starts the model servers only when the local LLM is needed. If they cannot be started, the session is transcribed and its windows stay pending until `tl extract`. Without the embedding server or a profile, relevance is skipped.
+
+### Removing part of a transcript
+
+The After tab's **Remove part of this transcript** takes a range (filled from your highlight; an empty end means the end of the lesson), previews the counts and asks before deleting. It refuses while that lesson is recording.
+
+| Data | What happens |
+|---|---|
+| Segments | Every segment overlapping the range goes |
+| Summaries, claims, quotes | Everything from the first affected summary onward, since a running summary carries text forward. The last clean summary stays |
+| Report, debrief, questions and answers | All deleted, since any of them may quote the text. The Markdown report is re-rendered |
+| Marks, speakers | Marks in the range, and speakers with no segments left |
+| Stored Claude calls | Request and response blanked; tokens and cost stay, so spend stays right |
+| `data/cloud-log.jsonl` | Every line of this lesson's Claude calls goes, including the parts that weren't removed. Costs stay in the session |
+| Retained audio | The whole file |
+| Search index and file | Rebuilt, vacuumed, WAL truncated |
+
+Not reached: text already sent to Anthropic (the preview counts the calls that held it), your manual notes, words saved to a course's vocabulary, and old copies in filesystem snapshots or backups.
 
 ## M0 benchmarks
 
@@ -202,10 +228,10 @@ The multilingual path is about twice as slow as the English one (RTF 0.66 vs 0.3
 
 - **Spans are segment-id ranges** (`segs: [first, last]`), not seconds. A 4B model points at `#ids` far more reliably than at timestamps. Timestamps are derived from the ranges, so quotes are still pointers into the transcript.
 - **The digest schema is enforced by llama-server's grammar.** Keys are ordered with the summary first, and every string has a `maxLength`. Without those caps the 4B model sometimes ran on until `max_tokens`. A digest that fails twice leaves its windows pending, and `tl extract` retries them.
-- **Digested every ~10 minutes, not per window.** Per-window extraction produced a stream of low-value claims and quotes. The digest instead hands the model the previous curated summary plus the new stretch, and asks for at most two of each — silence is the common case.
+- **Digested every ~10 minutes, not per window.** Per-window extraction produced a stream of low-value claims and quotes. The digest instead hands the model the previous curated summary plus the new stretch, and asks for at most two of each — silence is the common case. It writes no questions: judging what is worth the room's time is the part a 4B model can't do, so questions come from Claude.
 - **Relevance has two stages.**
   - Claims, asks, quotes and questions are embedded and compared with the themes. A digest's top 5 items with similarity ≥ 0.35 go to the local LLM, which scores them per theme with the profile as a fixed prefix (kept in llama-server's cache; `-np 2` gives digests and relevance a slot each).
-  - `for_me` = max(score × weight). An ask that matches a `capability` theme is flagged; that, or `for_me` ≥ 0.7, triggers escalation.
+  - `for_me` = max(score × weight). An ask that matches a `capability` theme is flagged; that, or `for_me` ≥ 0.7, pins the item as a hit.
   - Items keep their embedding similarities (`sim`) and their matched corpus chunks (`chunks`) in `relevance_json`.
 - **No sqlite-vec.** A profile corpus is a few hundred chunks, so a brute-force cosine over vectors held in memory is instant. That avoids a native extension.
 - **One SQLite file per session, no global index.** Cross-session search opens each session file. This is simple and never out of sync; revisit if you collect thousands of sessions.
@@ -247,17 +273,18 @@ src/store/          SQLite schema (session, speaker, segment, window, digest, it
 src/window.rs       60–120 s window builder (transcript chunking; digests span several windows)
 src/llm/            llama-server client (JsonModel trait); digest prompt + JSON schema
 src/items.rs        digests → validated items, verbatim quotes, speaker-intro proposals
-src/finalize.rs     the final pass: reconcile summary + moments + manual notes (+ the follow-up conversation)
-src/ask.rs          follow-up questions about a talk (whole transcript on Claude, matching lines locally)
+src/finalize.rs     the final pass: Claude reads everything, or the local LLM writes from its summaries
+src/ask.rs          requests about a talk: highlight and/or comment (whole transcript on Claude, matching lines locally)
+src/removal.rs      remove part of a transcript, with everything derived from it
 src/embed.rs        embedding client (llama-server --embedding)
 src/profile.rs      profile.toml, corpus (chunks + embeddings), distillation
 src/relevance.rs    embedding prefilter + LLM theme scoring, precision@k
-src/cloud.rs        Claude Messages API client: model choice, caching, structured output, cost, budget, call
-                    log, local fallback
-src/escalate.rs     takeaways, hooks, question drafts, debrief
+src/cloud.rs        Claude Messages API client: who may use Claude (policy, reachability, route), model choice,
+                    caching, structured output, cost, budget, call log, local fallback
+src/escalate.rs     takeaways, hooks, debrief (explicit CLI commands)
 src/prime.rs        event pages → speakers, recording rules (verbatim), shortlist
 src/course.rs       course presets (data/courses/<slug>.json): shared vocabulary, speakers, languages, corrections
-src/pipeline.rs     session runner for files and the microphone; Analyzer (extract → relevance → escalate)
+src/pipeline.rs     session runner for files and the microphone; Analyzer (local digest → relevance)
 src/server.rs       local web UI + JSON API; src/ui/index.html
 src/search.rs       session listing and cross-session search
 src/report.rs       Markdown report

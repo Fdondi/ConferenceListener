@@ -107,8 +107,8 @@ fn intro_proposals(segments: &[SegmentRow], intros: &[SpeakerIntro]) -> Vec<Spea
     out
 }
 
-/// Build the items of one digest: at most two claims, questions and quotes, validated
-/// against the digest range's real segments. `anchor` is the window row the items are
+/// Build the items of one digest: at most two claims and quotes, validated against the
+/// digest range's real segments. `anchor` is the window row the items are
 /// stored under (the first window of the span); `segments` must cover the whole span.
 /// `summary` is the materialized summary after this digest's update was applied.
 pub fn build_digest(
@@ -121,15 +121,9 @@ pub fn build_digest(
         summary: summary.trim().to_string(),
         ..Default::default()
     };
-    for (kind, list) in [("claim", &ex.claims), ("question", &ex.questions)] {
-        for st in list {
-            if let Some(mut item) = statement_item(anchor, segments, kind, st) {
-                // A question's "importance" is not meaningful; do not rank on it.
-                if kind == "question" {
-                    item.relevance.remove("importance");
-                }
-                out.items.push(item);
-            }
+    for st in &ex.claims {
+        if let Some(item) = statement_item(anchor, segments, "claim", st) {
+            out.items.push(item);
         }
     }
     for q in &ex.quote_spans {
@@ -341,11 +335,10 @@ mod tests {
         let w = build_digest(&window(), &segments(), &d.summary, &d);
         assert_eq!(w.summary, "Results and hiring.");
         let kinds: Vec<&str> = w.items.iter().map(|i| i.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["claim", "question", "quote"]);
-        let q = w.items.iter().find(|i| i.kind == "question").unwrap();
-        assert!(
-            !q.relevance.contains_key("importance"),
-            "questions are not ranked on importance"
+        assert_eq!(
+            kinds,
+            vec!["claim", "quote"],
+            "questions in old output are ignored"
         );
         let quote = w.items.iter().find(|i| i.kind == "quote").unwrap();
         assert!(quote.text.contains("forty percent"), "quotes are verbatim");

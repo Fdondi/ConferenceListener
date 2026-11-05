@@ -10,20 +10,26 @@
 //!   same picker can switch Claude off in favour of the local LLM.
 //! - Every call is appended to `data/cloud-log.jsonl` (what was sent, what came back, cost);
 //!   session calls are also logged in the session database and checked against its budget.
+//! - Nothing calls Claude on its own: a call follows a user action (Finalize, a highlight
+//!   or comment, a `tl` command). [`route`] decides who does a lesson's work: Claude when
+//!   [`policy`] allows it and the API really answers, otherwise the local LLM, which is
+//!   not started until then.
 //!
 //! Only text leaves the device: transcript excerpts, extracted items, the profile.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{CloudConfig, Config};
+use crate::course::Course;
 use crate::llm::{JsonModel, parse_json_object};
 use crate::store::{CloudCallRow, Store, now_rfc3339};
 
@@ -39,8 +45,18 @@ pub const MODELS: &[(&str, &str)] = &[
 ];
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// How long the reachability probe may take, and how long its answer is reused (the web
+/// UI polls).
+const REACH_TIMEOUT: Duration = Duration::from_secs(4);
+const REACH_TTL: Duration = Duration::from_secs(30);
+/// The slowest output a request's timeout allows for: a call asking for a lot of output
+/// (Finalize) can outlast `timeout_secs`, and giving up would waste what it already cost.
+const SLOW_OUTPUT_TOKENS_PER_SEC: u64 = 64;
+
 /// Spend of every Claude call since this process started, in micro-dollars.
 static PROCESS_SPEND: AtomicU64 = AtomicU64::new(0);
+/// The last reachability answer.
+static REACH: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 /// USD spent on Claude since `tl` started (all sessions, priming included).
 pub fn process_spend_usd() -> f64 {
@@ -124,10 +140,92 @@ pub fn is_unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
+/// True when the account has no credit: the API answers, so the reachability probe passes,
+/// but it takes no work until someone tops it up.
+pub fn is_out_of_credit(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.to_string().contains("credit balance"))
+}
+
+/// True when a failed call should go to the local LLM rather than end as an error.
+pub fn must_fall_back(e: &anyhow::Error) -> bool {
+    is_unreachable(e) || is_out_of_credit(e)
+}
+
+/// Why this lesson and its course keep it from Claude; `None` when they don't. The
+/// lesson's explicit choice wins over the course, and a course file that is missing or
+/// can't be read counts as offline, because its flag might say so.
+fn lesson_policy(cfg: &Config, store: &Store) -> Result<Option<String>> {
+    match store.cloud_override()? {
+        Some(true) => return Ok(None),
+        Some(false) => return Ok(Some("this lesson is offline".into())),
+        None => {}
+    }
+    let Some(slug) = store.session()?.course else {
+        return Ok(None);
+    };
+    Ok(match Course::load(cfg, &slug) {
+        Ok(Some(c)) if c.offline => Some(format!("course {slug} is offline")),
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!("course {slug}'s file is missing, so it may be offline")),
+        Err(e) => Some(format!("course {slug} could not be read ({e:#})")),
+    })
+}
+
+/// Why this session may not go to Claude; `None` when it may.
+pub fn policy(cfg: &Config, store: &Store) -> Result<Option<String>> {
+    if !cfg.cloud.enabled {
+        return Ok(Some("cloud calls are disabled ([cloud] enabled = false)".into()));
+    }
+    if choice(cfg).is_local() {
+        return Ok(Some("the local model is selected in the header".into()));
+    }
+    lesson_policy(cfg, store)
+}
+
+/// True when the API answers an authenticated, free request right now. Only a success
+/// counts: a captive portal, no network and a bad key all mean Claude can't be used. It
+/// can't see an empty account; [`is_out_of_credit`] catches that when a call fails.
+pub fn reachable(cfg: &Config) -> bool {
+    let mut last = REACH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ok)) = *last
+        && at.elapsed() < REACH_TTL
+    {
+        return ok;
+    }
+    let ok = matches!(CloudClient::build(cfg), Ok(Some(c)) if c.probe());
+    if !ok {
+        tracing::info!("the Anthropic API is not reachable right now");
+    }
+    *last = Some((Instant::now(), ok));
+    ok
+}
+
+/// Who does a lesson's work.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    Claude,
+    /// The local LLM, and why Claude can't be used.
+    Local(String),
+}
+
+/// Claude when the session may go to it and the API answers; otherwise the local LLM.
+pub fn route(cfg: &Config, store: &Store) -> Result<Route> {
+    if let Some(why) = policy(cfg, store)? {
+        return Ok(Route::Local(why));
+    }
+    if !CloudClient::has_credentials() {
+        return Ok(Route::Local("no Anthropic credentials".into()));
+    }
+    if !reachable(cfg) {
+        return Ok(Route::Local("the Anthropic API is not reachable".into()));
+    }
+    Ok(Route::Claude)
+}
+
 /// Run a post-session step (finalize, questions) on Claude when it is wanted (`use_cloud`)
 /// and chosen, else on the local LLM. The local LLM also stands in, with a warning for
-/// the user, when there are no credentials or the API cannot be reached; any other cloud
-/// error is returned as is.
+/// the user, when there are no credentials, the API cannot be reached or the account is
+/// out of credit; any other cloud error is returned as is.
 pub fn with_fallback<T>(
     cfg: &Config,
     use_cloud: bool,
@@ -140,8 +238,8 @@ pub fn with_fallback<T>(
     let warning = match CloudClient::from_config(cfg)? {
         Some(c) => match cloud(&c) {
             Ok(v) => return Ok((v, None)),
-            Err(e) if is_unreachable(&e) => format!(
-                "Claude is unreachable ({}); the local model answered instead",
+            Err(e) if must_fall_back(&e) => format!(
+                "Claude can't be used right now ({}); the local model answered instead",
                 e.root_cause()
             ),
             Err(e) => return Err(e),
@@ -168,6 +266,8 @@ enum Auth {
 pub struct CloudClient {
     http: reqwest::blocking::Client,
     cfg: CloudConfig,
+    /// The whole configuration: session calls look up the lesson's course in it.
+    app_cfg: Config,
     base_url: String,
     auth: Auth,
     log_path: PathBuf,
@@ -262,16 +362,6 @@ impl CloudClient {
         Self::build(cfg)
     }
 
-    /// As `from_config`, but ignores the local-model choice: for calls that must go
-    /// to the cloud when it is reachable (the finalize pass). The local LLM is only
-    /// a last resort there — its context is too small for the full transcript.
-    pub fn from_config_force_cloud(cfg: &Config) -> Result<Option<Self>> {
-        if !cfg.cloud.enabled {
-            return Ok(None);
-        }
-        Self::build(cfg)
-    }
-
     fn build(cfg: &Config) -> Result<Option<Self>> {
         let Some(auth) = find_auth() else {
             return Ok(None);
@@ -285,11 +375,27 @@ impl CloudClient {
                 .timeout(Duration::from_secs(cfg.cloud.timeout_secs))
                 .build()?,
             cfg: cfg.cloud.clone(),
+            app_cfg: cfg.clone(),
             base_url,
             auth,
             log_path: data_dir(cfg).join("cloud-log.jsonl"),
             choice_path: data_dir(cfg).join("cloud-choice.json"),
         }))
+    }
+
+    /// One authenticated, free request: listing the models costs nothing.
+    fn probe(&self) -> bool {
+        let url = format!("{}/v1/models", self.base_url.trim_end_matches('/'));
+        let req = self
+            .http
+            .get(&url)
+            .timeout(REACH_TIMEOUT)
+            .header("anthropic-version", API_VERSION);
+        let req = match &self.auth {
+            Auth::ApiKey(k) => req.header("x-api-key", k),
+            Auth::Bearer(t) => req.bearer_auth(t).header("anthropic-beta", OAUTH_BETA),
+        };
+        req.send().is_ok_and(|r| r.status().is_success())
     }
 
     /// True when Anthropic credentials are available (whatever the current choice).
@@ -467,11 +573,17 @@ impl CloudClient {
     fn send(&self, body: &Value, fallback: bool) -> Result<(bool, String)> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let mut betas = if fallback { vec![FALLBACK_BETA] } else { vec![] };
+        let timeout = Duration::from_secs(
+            self.cfg
+                .timeout_secs
+                .max(body["max_tokens"].as_u64().unwrap_or(0) / SLOW_OUTPUT_TOKENS_PER_SEC),
+        );
         let mut attempt = 0;
         loop {
             let mut req = self
                 .http
                 .post(&url)
+                .timeout(timeout)
                 .header("anthropic-version", API_VERSION)
                 .header("content-type", "application/json");
             req = match &self.auth {
@@ -607,6 +719,9 @@ fn session_exchange(
     schema: Option<&Value>,
     max_tokens: u32,
 ) -> Result<CloudReply> {
+    if let Some(why) = lesson_policy(&client.app_cfg, store)? {
+        bail!("not sent to Claude: {why}");
+    }
     let (spent, _) = store.cloud_spend(None)?;
     let input_chars = system.len() + messages.iter().map(|m| m.to_string().len()).sum::<usize>();
     let estimate = client.estimate_usd(input_chars, max_tokens);
@@ -616,7 +731,9 @@ fn session_exchange(
             "session cloud budget reached: ${spent:.3} spent, next call ~${estimate:.3}, budget ${budget:.2} ([cloud] session_budget_usd)"
         );
     }
+    let started = Instant::now();
     let result = client.exchange(purpose, system, messages, schema, max_tokens);
+    let secs = started.elapsed().as_secs_f64();
     let row = match &result {
         Ok(r) => CloudCallRow {
             at: now_rfc3339(),
@@ -630,6 +747,7 @@ fn session_exchange(
             cache_write: r.usage.cache_creation_input_tokens,
             cost_usd: r.cost_usd,
             ok: true,
+            duration_secs: Some(secs),
             ..Default::default()
         },
         Err(e) => CloudCallRow {
@@ -639,13 +757,14 @@ fn session_exchange(
             request_json: json!({"system": system, "messages": messages}).to_string(),
             ok: false,
             error: Some(format!("{e:#}")),
+            duration_secs: Some(secs),
             ..Default::default()
         },
     };
     store.log_cloud_call(&row)?;
     if let Ok(r) = &result {
         tracing::info!(
-            "cloud {purpose}: ${:.4} (in {} + cache read {} / write {}, out {})",
+            "cloud {purpose}: {secs:.0} s, ${:.4} (in {} + cache read {} / write {}, out {})",
             r.cost_usd,
             r.usage.input_tokens,
             r.usage.cache_read_input_tokens,
@@ -725,6 +844,7 @@ pub(crate) mod tests {
         CloudClient {
             http: reqwest::blocking::Client::new(),
             cfg: CloudConfig::default(),
+            app_cfg: Config::default(),
             base_url: url.into(),
             auth: Auth::ApiKey("test-key".into()),
             log_path: dir.join("cloud-log.jsonl"),
@@ -808,6 +928,172 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(c.chat("ask", "SYSTEM", &msgs, 1000).is_err());
+    }
+
+    /// A configuration whose course files and model choice live in `dir`.
+    fn cfg_in(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.storage.sessions_dir = dir.join("sessions");
+        cfg.storage.courses_dir = dir.join("courses");
+        cfg
+    }
+
+    fn save_course(cfg: &Config, slug: &str, offline: bool) {
+        Course {
+            slug: slug.into(),
+            title: slug.into(),
+            offline,
+            ..Default::default()
+        }
+        .save(cfg)
+        .unwrap();
+    }
+
+    fn lesson(course: Option<&str>) -> Store {
+        let mut m = crate::store::tests::meta();
+        m.course = course.map(str::to_string);
+        Store::create_in_memory(&m).unwrap()
+    }
+
+    #[test]
+    fn who_may_use_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(dir.path());
+        save_course(&cfg, "open", false);
+        save_course(&cfg, "closed", true);
+        let allowed = |course: Option<&str>, setting: Option<bool>| {
+            let store = lesson(course);
+            store.set_cloud_override(setting).unwrap();
+            policy(&cfg, &store).unwrap().is_none()
+        };
+        // Lesson setting not given: the course decides.
+        assert!(allowed(None, None));
+        assert!(allowed(Some("open"), None));
+        assert!(!allowed(Some("closed"), None));
+        // Offline lesson: blocked in any course.
+        assert!(!allowed(None, Some(false)));
+        assert!(!allowed(Some("open"), Some(false)));
+        assert!(!allowed(Some("closed"), Some(false)));
+        // Explicitly allowed: wins over an offline course.
+        assert!(allowed(Some("closed"), Some(true)));
+        assert!(allowed(None, Some(true)));
+    }
+
+    #[test]
+    fn a_course_that_cannot_be_read_blocks_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(dir.path());
+        save_course(&cfg, "broken", false);
+        std::fs::write(Course::path(&cfg, "broken"), "not json").unwrap();
+        let why = policy(&cfg, &lesson(Some("broken"))).unwrap().unwrap();
+        assert!(why.contains("could not be read"), "{why}");
+        let why = policy(&cfg, &lesson(Some("gone"))).unwrap().unwrap();
+        assert!(why.contains("missing"), "{why}");
+    }
+
+    #[test]
+    fn moving_a_lesson_or_changing_a_course_applies_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(dir.path());
+        save_course(&cfg, "open", false);
+        save_course(&cfg, "closed", true);
+        let store = lesson(Some("open"));
+        assert!(policy(&cfg, &store).unwrap().is_none());
+        store.set_course(Some("closed")).unwrap();
+        assert!(policy(&cfg, &store).unwrap().is_some());
+        save_course(&cfg, "closed", false);
+        assert!(policy(&cfg, &store).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_master_switch_and_the_header_also_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_in(dir.path());
+        let store = lesson(None);
+        store.set_cloud_override(Some(true)).unwrap();
+        assert!(policy(&cfg, &store).unwrap().is_none());
+        set_choice(
+            &cfg,
+            &Choice {
+                provider: "local".into(),
+                model: cfg.cloud.model.clone(),
+                effort: cfg.cloud.effort.clone(),
+            },
+        )
+        .unwrap();
+        assert!(policy(&cfg, &store).unwrap().unwrap().contains("header"));
+        std::fs::remove_file(dir.path().join("cloud-choice.json")).unwrap();
+        cfg.cloud.enabled = false;
+        assert!(policy(&cfg, &store).unwrap().unwrap().contains("disabled"));
+    }
+
+    #[test]
+    fn a_blocked_lesson_makes_no_call_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = mock_api(vec![reply(r#"{"answer": "sent anyway"}"#)]);
+        let c = client_for(&url, dir.path());
+        let store = lesson(None);
+        store.set_cloud_override(Some(false)).unwrap();
+        let schema = json!({"type": "object"});
+        let e = session_call(&c, &store, "t", "s", "u", &schema, 100).unwrap_err();
+        assert!(e.to_string().contains("not sent to Claude"), "{e:#}");
+        let msgs = [json!({"role": "user", "content": "why?"})];
+        assert!(session_chat(&c, &store, "t", "s", &msgs, 100).is_err());
+        assert!(seen.lock().unwrap().is_empty(), "nothing left the machine");
+        assert!(store.cloud_calls().unwrap().is_empty());
+        assert!(!dir.path().join("cloud-log.jsonl").exists());
+    }
+
+    #[test]
+    fn a_blocked_lesson_routes_to_the_local_model_without_a_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_in(dir.path());
+        // Nothing listens here: a probe would say so, but the reason must be the lesson.
+        cfg.cloud.base_url = "http://127.0.0.1:1".into();
+        let store = lesson(None);
+        store.set_cloud_override(Some(false)).unwrap();
+        assert_eq!(
+            route(&cfg, &store).unwrap(),
+            Route::Local("this lesson is offline".into())
+        );
+    }
+
+    /// A server that answers every request with `status`.
+    fn status_server(status: u16) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let _ = req.respond(tiny_http::Response::from_string("{}").with_status_code(status));
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn only_a_success_counts_as_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(client_for(&status_server(200), dir.path()).probe());
+        assert!(!client_for(&status_server(401), dir.path()).probe(), "bad key");
+        assert!(!client_for(&status_server(503), dir.path()).probe());
+        assert!(!client_for("http://127.0.0.1:1", dir.path()).probe(), "refused");
+    }
+
+    #[test]
+    fn an_empty_account_and_a_lost_network_fall_back_but_other_errors_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = json!({"type": "object"});
+        let lost = client_for("http://127.0.0.1:1", dir.path())
+            .call("t", "s", "u", &schema, 10)
+            .unwrap_err();
+        assert!(must_fall_back(&lost), "{lost:#}");
+        let empty = anyhow::anyhow!(
+            "Claude API error: Your credit balance is too low to access the Anthropic API."
+        )
+        .context("cloud call (finalize)");
+        assert!(is_out_of_credit(&empty) && must_fall_back(&empty));
+        let declined = anyhow::anyhow!("Claude declined the request (cyber)");
+        assert!(!must_fall_back(&declined));
     }
 
     #[test]

@@ -2,31 +2,35 @@
 //!
 //! ```text
 //!  ASR thread:  AudioSource → SpeechEngine → SegmentBuilder ──segments──┐
-//!  main thread: store segments → WindowBuilder → store windows ──ids────┼─► LLM thread (Analyzer):
-//!                                                                      │   accumulate windows into
-//!                                                                      │   ~10-minute spans → digest:
-//!                                                                      │   append to the running
-//!                                                                      │   summary (full rewrite on
-//!                                                                      │   compaction) + ≤2 each of
-//!                                                                      │   quotes / claims / questions
+//!  main thread: store segments → WindowBuilder → store windows ──ids────┼─► LLM thread, every
+//!                                                                      │   ~10 minutes: if Claude
+//!                                                                      │   can be used, nothing;
+//!                                                                      │   otherwise (Analyzer)
+//!                                                                      │   digest what is pending:
+//!                                                                      │   last summary + new
+//!                                                                      │   stretch → updated
+//!                                                                      │   summary + ≤2 each of
+//!                                                                      │   quotes / claims
 //!                                                                      │   → relevance (M2)
-//!                                                                      │   → cloud escalation (M5)
 //! ```
 //! The LLM worker may fall behind; the ASR thread never waits for it. A live source is
 //! paced by the microphone; a file runs as fast as the hardware allows.
+//!
+//! The local LLM is only the fallback for when Claude can't be used: while [`cloud::route`]
+//! says Claude, it isn't started and windows stay pending until the user finalizes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, unbounded};
 
 use crate::asr::{self, Segment, SegmentBuilder};
 use crate::audio::{AudioSource, FileSource, MicSource, MicStats, PrefixedSource, probe_duration};
-use crate::cloud::CloudClient;
+use crate::cloud::{self, CloudClient, Route};
 use crate::config::Config;
 use crate::course::Course;
 use crate::escalate::Escalator;
@@ -37,13 +41,53 @@ use crate::prime::Prime;
 use crate::profile::Profile;
 use crate::relevance::RelevanceCtx;
 use crate::report;
-use crate::store::{DigestRow, SegmentRow, SessionMeta, Store, WindowRow, now_rfc3339};
+use crate::store::{SessionMeta, Store, WindowRow, now_rfc3339};
 use crate::text::slug;
 use crate::vocab::{VocabBias, VocabTally};
 use crate::window::{ClosedWindow, WindowBuilder, WindowSeg};
 
 /// Confidence of a name from an introduction that matches an expected (primed) speaker.
 const PRIMED_INTRO_CONFIDENCE: f64 = 0.75;
+/// How long finalize waits for a session's tail to be digested before going ahead.
+const WORKER_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// The session whose digest worker is running (one pipeline per process).
+static DIGESTING: Mutex<Option<String>> = Mutex::new(None);
+
+fn session_stem(db: &Path) -> String {
+    db.file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+}
+
+/// Marks a session's digest worker as running, for as long as this lives.
+struct WorkerRunning;
+
+impl WorkerRunning {
+    fn begin(db: &Path) -> Self {
+        *DIGESTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_stem(db));
+        Self
+    }
+}
+
+impl Drop for WorkerRunning {
+    fn drop(&mut self) {
+        *DIGESTING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Wait for this session's digest worker to finish, so a local catch-up can't digest the
+/// same windows at the same time. Returns at once if it isn't running.
+pub fn wait_for_worker(db: &Path) {
+    let stem = session_stem(db);
+    let deadline = Instant::now() + WORKER_WAIT;
+    while Instant::now() < deadline {
+        if DIGESTING.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(stem.as_str()) {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    tracing::warn!("the session's digest worker is still running; going ahead anyway");
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOptions {
@@ -60,8 +104,10 @@ pub struct ProcessOptions {
     pub course: Option<String>,
     /// Language override (`en`, `it`, `auto`, …); default from config / priming.
     pub language: Option<String>,
-    /// Never call the cloud during this session.
+    /// Mark this lesson offline: it never goes to Claude until you say otherwise.
     pub no_cloud: bool,
+    /// Allow Claude for this lesson even if its course is offline.
+    pub allow_cloud: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,7 +121,10 @@ pub struct LiveOptions {
     pub course: Option<String>,
     pub language: Option<String>,
     pub no_llm: bool,
+    /// Mark this lesson offline: it never goes to Claude until you say otherwise.
     pub no_cloud: bool,
+    /// Allow Claude for this lesson even if its course is offline.
+    pub allow_cloud: bool,
     /// Keep the captured audio as a WAV next to the database (off by default).
     pub keep_audio: bool,
     /// Print segments to stdout as they are transcribed.
@@ -105,7 +154,6 @@ pub struct ExtractStats {
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub relevance_hits: usize,
-    pub escalated: usize,
 }
 
 impl ExtractStats {
@@ -191,7 +239,8 @@ impl LiveState {
     }
 }
 
-/// Everything after transcription: extraction, relevance and escalation per window.
+/// Everything after transcription: digests and relevance on the local LLM, plus the Claude
+/// client for the steps a user asks for by name (`tl escalate`, `tl debrief`).
 pub struct Analyzer {
     pub cfg: Config,
     pub llm: Option<LlamaClient>,
@@ -252,18 +301,6 @@ impl Analyzer {
         } else {
             None
         };
-        if let Some(c) = &cloud {
-            tracing::info!(
-                "cloud escalation on ({}; budget ${:.2}/session{})",
-                c.model(),
-                cfg.cloud.session_budget_usd,
-                if cfg.cloud.auto_escalate {
-                    ", automatic"
-                } else {
-                    ", manual only"
-                }
-            );
-        }
         let expected = prime
             .as_ref()
             .map(|p| p.speakers.iter().map(|s| s.name.clone()).collect())
@@ -280,6 +317,18 @@ impl Analyzer {
         })
     }
 
+    /// A local-LLM analyzer for a stored lesson, with its priming and course preset (digests
+    /// write confident mistranscription corrections back into the preset).
+    pub fn for_session(cfg: &Config, store: &Store) -> Result<Self> {
+        let meta = store.session()?;
+        let prime: Option<Prime> = serde_json::from_value(meta.event_meta).ok();
+        let course = meta
+            .course
+            .as_deref()
+            .and_then(|slug| Course::load(cfg, slug).ok().flatten());
+        Self::new(cfg, true, false, prime, course)
+    }
+
     pub fn escalator(&self) -> Option<Escalator<'_>> {
         self.cloud
             .as_ref()
@@ -287,9 +336,8 @@ impl Analyzer {
     }
 
     /// Digest one span of windows: update the running summary — usually by appending the
-    /// new material plus a few exact edits, a full rewrite on compaction — and keep at
-    /// most two claims, questions and quotes. LLM failures leave the span's windows
-    /// pending and are not fatal; storage errors are.
+    /// new material plus a few exact edits — and keep at most two claims and quotes. LLM
+    /// failures leave the span's windows pending and are not fatal; storage errors are.
     pub fn digest(
         &self,
         store: &mut Store,
@@ -317,26 +365,11 @@ impl Analyzer {
             None => Vec::new(),
         };
         let prev = store.latest_summary()?.unwrap_or_default();
-        // Past stretches stay in the prompt as a stable prefix until the budget forces
-        // a compaction; the plan is rebuilt from the stored digest rows, so live runs
-        // and resumes see the same epochs.
-        let blocks = past_stretch_blocks(store)?;
-        let incoming = digest::est_tokens(&digest::stretch_block(&segments));
-        let (prefix, compact) =
-            digest::plan_prefix(&blocks, incoming, self.cfg.digest.compact_tokens);
-        let rewrite = prev.trim().is_empty()
-            || compact
-            || digest::word_count(&prev) > digest::SUMMARY_REWRITE_WORDS;
-        if compact {
-            tracing::info!(
-                "digest: transcript prefix over budget ({} tokens), compacting with a full rewrite",
-                self.cfg.digest.compact_tokens
-            );
-        }
+        let rewrite =
+            prev.trim().is_empty() || digest::word_count(&prev) > digest::SUMMARY_REWRITE_WORDS;
         match digest::run_digest(
             llm,
             &prev,
-            &prefix,
             &segments,
             &speakers,
             &expected,
@@ -416,7 +449,7 @@ impl Analyzer {
         Ok(())
     }
 
-    /// Relevance scoring and automatic escalation (errors are logged, not fatal).
+    /// Relevance scoring (errors are logged, not fatal).
     pub fn after_extraction(&self, store: &Store, window_id: i64, stats: &mut ExtractStats) {
         if let (Some(rel), Some(llm)) = (&self.rel, &self.llm) {
             match rel.score_window(llm, store, window_id) {
@@ -427,20 +460,6 @@ impl Analyzer {
                     }
                 }
                 Err(e) => tracing::warn!("relevance scoring failed: {e:#}"),
-            }
-        }
-        if self.cfg.cloud.auto_escalate
-            && self.rel.is_some()
-            && let Some(esc) = self.escalator()
-        {
-            match esc.auto_window(
-                store,
-                window_id,
-                self.cfg.profile.hit_score,
-                self.cfg.cloud.max_auto_per_session,
-            ) {
-                Ok(n) => stats.escalated += n,
-                Err(e) => tracing::warn!("escalation failed: {e:#}"),
             }
         }
     }
@@ -474,40 +493,6 @@ fn name_main_speaker(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The transcript block of one past digest, byte-identical to what that digest's prompt
-/// carried: the same segments rendered by the same formatter.
-fn stretch_segments(store: &Store, row: &DigestRow) -> Result<Vec<SegmentRow>> {
-    let windows = store.windows()?;
-    let in_span: Vec<&WindowRow> = windows
-        .iter()
-        .filter(|w| w.t_start >= row.t_start && w.t_end <= row.t_end)
-        .collect();
-    let (Some(first), Some(last)) = (in_span.first(), in_span.last()) else {
-        return Ok(Vec::new());
-    };
-    store.segments_in_range(first.seg_first, last.seg_last)
-}
-
-/// One `(token estimate, text)` block per past digest, oldest first. Rebuilt from the
-/// stored digest rows on every digest, so the prefix plan needs no persisted state.
-fn past_stretch_blocks(store: &Store) -> Result<Vec<(usize, String)>> {
-    let mut blocks = Vec::new();
-    for row in store.digests()? {
-        let segs = stretch_segments(store, &row)?;
-        if segs.is_empty() {
-            continue;
-        }
-        let b = format!(
-            "Stretch [{}–{}]:\n{}",
-            fmt_ts(row.t_start),
-            fmt_ts(row.t_end),
-            digest::stretch_block(&segs)
-        );
-        blocks.push((digest::est_tokens(&b), b));
-    }
-    Ok(blocks)
-}
-
 enum AsrMsg {
     Segment(Segment),
     Progress(f64),
@@ -526,10 +511,23 @@ struct SessionSpec {
     course: Option<String>,
     language: Option<String>,
     use_llm: bool,
-    use_cloud: bool,
+    /// The lesson's Claude setting to save: `None` leaves it as it is, so a resume can't
+    /// lose it.
+    cloud_override: Option<bool>,
     echo: bool,
     /// Continue the session in `db` (which must exist) instead of creating a new one.
     resume: bool,
+}
+
+/// What the start options say about Claude; refusing wins if both were given.
+fn cloud_choice(no_cloud: bool, allow_cloud: bool) -> Option<bool> {
+    if no_cloud {
+        Some(false)
+    } else if allow_cloud {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 pub fn process_file(cfg: &Config, opts: &ProcessOptions) -> Result<ProcessOutcome> {
@@ -553,7 +551,7 @@ pub fn process_file(cfg: &Config, opts: &ProcessOptions) -> Result<ProcessOutcom
             course: opts.course.clone(),
             language: opts.language.clone(),
             use_llm: !opts.no_llm,
-            use_cloud: !opts.no_cloud,
+            cloud_override: cloud_choice(opts.no_cloud, opts.allow_cloud),
             echo: false,
             resume: false,
         },
@@ -596,7 +594,7 @@ pub fn live_session(
             course: opts.course.clone(),
             language: opts.language.clone(),
             use_llm: !opts.no_llm,
-            use_cloud: !opts.no_cloud,
+            cloud_override: cloud_choice(opts.no_cloud, opts.allow_cloud),
             echo: opts.echo,
             resume: opts.resume,
         },
@@ -717,23 +715,6 @@ fn run_session(
         },
         None => None,
     };
-    if spec.use_llm {
-        if let Some(l) = &live {
-            l.update(|s| s.phase = "starting models".into());
-        }
-        crate::model_servers::prepare_for_session();
-    }
-    let analyzer = Arc::new(Analyzer::new(
-        cfg,
-        spec.use_llm,
-        spec.use_cloud,
-        spec.prime.clone(),
-        course.clone(),
-    )?);
-    let llm_model = analyzer
-        .llm
-        .as_ref()
-        .map(|c| c.served_model().unwrap_or_else(|| cfg.llm.model.clone()));
     let fresh = resumed.is_none();
     let store = match resumed {
         Some(s) => s,
@@ -749,7 +730,7 @@ fn run_session(
                 language: None,
                 asr_model: None,
                 diar_model: Some(model_label(&cfg.models.diar_onnx)),
-                llm_model,
+                llm_model: None,
                 course: spec.course.clone(),
                 kept_unassigned: false,
                 event_meta: spec
@@ -761,9 +742,40 @@ fn run_session(
             },
         )?,
     };
+    if spec.cloud_override.is_some() {
+        store.set_cloud_override(spec.cloud_override)?;
+    }
+    // The local LLM starts only when Claude can't do the work. The worker asks again at
+    // every digest, so a network lost mid-lecture is caught there.
+    let local_now = spec.use_llm
+        && match cloud::route(cfg, &store)? {
+            Route::Claude => {
+                tracing::info!("Claude can be used: the local LLM stays off");
+                false
+            }
+            Route::Local(why) => {
+                tracing::info!("using the local LLM: {why}");
+                if let Some(l) = &live {
+                    l.update(|s| s.phase = "starting models".into());
+                }
+                crate::model_servers::prepare_for_session();
+                true
+            }
+        };
+    // Claude is never called from here: only when the user asks.
+    let analyzer = Arc::new(Analyzer::new(
+        cfg,
+        local_now,
+        false,
+        spec.prime.clone(),
+        course.clone(),
+    )?);
+    if let Some(c) = &analyzer.llm {
+        store.set_llm_model(&c.served_model().unwrap_or_else(|| cfg.llm.model.clone()))?;
+    }
     // Notes given at the start of the session land in the manual notes the final
     // pass reconciles with the transcript (a resumed session keeps its own).
-    if !fresh
+    if fresh
         && let Some(notes) = &spec.notes
         && !notes.trim().is_empty()
     {
@@ -835,7 +847,7 @@ fn run_session(
     })?;
 
     let (win_tx, win_rx) = unbounded::<i64>();
-    let llm_handle = if analyzer.llm.is_some() {
+    let llm_handle = if spec.use_llm {
         let db = db_path.clone();
         let a = analyzer.clone();
         Some(
@@ -972,7 +984,7 @@ fn run_session(
     let llm = match llm_handle {
         Some(h) => {
             if n_windows > 0 {
-                tracing::info!("waiting for LLM extraction to finish…");
+                tracing::debug!("waiting for the LLM worker to finish…");
             }
             h.join().map_err(|_| anyhow!("LLM thread panicked"))??
         }
@@ -1006,28 +1018,73 @@ fn run_session(
 }
 
 fn llm_worker(db: &Path, analyzer: &Analyzer, windows: Receiver<i64>) -> Result<ExtractStats> {
+    let _running = WorkerRunning::begin(db);
     let mut store = Store::open(db)?;
     let mut stats = ExtractStats::default();
-    let mut span: Vec<WindowRow> = Vec::new();
+    let mut local = None;
+    let mut tick_from: Option<f64> = None;
     for id in windows {
         let w = store.window(id)?;
         // Consumed by a manual digest from the UI while this span was open.
         if w.status == "done" {
             continue;
         }
-        span.push(w);
-        if span.last().unwrap().t_end - span.first().unwrap().t_start
-            >= analyzer.cfg.digest.secs
-        {
-            analyzer.digest(&mut store, &span, &mut stats)?;
-            span.clear();
+        let from = *tick_from.get_or_insert(w.t_start);
+        if w.t_end - from >= analyzer.cfg.digest.secs {
+            digest_if_local(&mut store, analyzer, &mut local, false, &mut stats)?;
+            tick_from = None;
         }
     }
     // The tail of the session is digested too, so the summary covers everything.
-    if !span.is_empty() {
-        analyzer.digest(&mut store, &span, &mut stats)?;
-    }
+    digest_if_local(&mut store, analyzer, &mut local, true, &mut stats)?;
     Ok(stats)
+}
+
+/// One tick of the worker: while Claude can be used the windows stay pending; otherwise
+/// the local LLM digests them, however many piled up. `local` keeps the analyzer built
+/// for a session that started without one; a failed start is logged and tried again at
+/// the next tick.
+fn digest_if_local(
+    store: &mut Store,
+    analyzer: &Analyzer,
+    local: &mut Option<Analyzer>,
+    with_tail: bool,
+    stats: &mut ExtractStats,
+) -> Result<()> {
+    let why = match cloud::route(&analyzer.cfg, store)? {
+        Route::Claude => return Ok(()),
+        Route::Local(why) => why,
+    };
+    if analyzer.llm.is_some() {
+        return digest_pending(store, analyzer, with_tail, stats);
+    }
+    if local.is_none() {
+        tracing::info!("starting the local LLM: {why}");
+        *local = start_local(&analyzer.cfg, analyzer.prime.clone(), analyzer.course.clone());
+        if let Some(c) = local.as_ref().and_then(|a| a.llm.as_ref()) {
+            store.set_llm_model(&c.served_model().unwrap_or_else(|| analyzer.cfg.llm.model.clone()))?;
+        }
+    }
+    match local.as_ref() {
+        Some(a) => digest_pending(store, a, with_tail, stats),
+        None => Ok(()),
+    }
+}
+
+/// Start the local servers and connect to them; `None` (logged) when that fails.
+fn start_local(cfg: &Config, prime: Option<Prime>, course: Option<Course>) -> Option<Analyzer> {
+    if let Err(e) = crate::model_servers::ensure_for_work() {
+        tracing::warn!("the local LLM could not be started: {e:#}");
+        return None;
+    }
+    match Analyzer::new(cfg, true, false, prime, course) {
+        Ok(a) if a.llm.is_some() => Some(a),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!("the local LLM could not be used: {e:#}");
+            None
+        }
+    }
 }
 
 /// Group windows into digest spans of at least `secs` of audio (the last span may be
@@ -1050,8 +1107,29 @@ pub fn cut_spans(windows: Vec<WindowRow>, secs: f64) -> Vec<Vec<WindowRow>> {
 /// Run digests over every window not yet consumed (resume / retry).
 pub fn extract_pending(store: &mut Store, analyzer: &Analyzer) -> Result<ExtractStats> {
     let mut stats = ExtractStats::default();
+    digest_pending(store, analyzer, true, &mut stats)?;
+    Ok(stats)
+}
+
+/// Digest the windows not yet consumed. Without `with_tail`, a last span shorter than a
+/// digest stays pending for the next tick, so a recording in progress keeps its ~10-minute
+/// stretches.
+fn digest_pending(
+    store: &mut Store,
+    analyzer: &Analyzer,
+    with_tail: bool,
+    stats: &mut ExtractStats,
+) -> Result<()> {
+    let secs = analyzer.cfg.digest.secs;
     let pending = store.unfinished_windows()?;
-    let spans = cut_spans(pending, analyzer.cfg.digest.secs);
+    let mut spans = cut_spans(pending, secs);
+    if !with_tail
+        && spans
+            .last()
+            .is_some_and(|s| s.last().unwrap().t_end - s.first().unwrap().t_start < secs)
+    {
+        spans.pop();
+    }
     let n = spans.len();
     for (i, span) in spans.iter().enumerate() {
         let first = span.first().unwrap();
@@ -1062,9 +1140,9 @@ pub fn extract_pending(store: &mut Store, analyzer: &Analyzer) -> Result<Extract
             fmt_ts(last.t_end),
             span.len()
         );
-        analyzer.digest(store, span, &mut stats)?;
+        analyzer.digest(store, span, stats)?;
     }
-    Ok(stats)
+    Ok(())
 }
 
 /// Re-score every extracted window against the current profile (no escalation).

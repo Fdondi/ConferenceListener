@@ -25,14 +25,10 @@ max_secs = 120.0     # and always closes before this long
 pause_secs = 1.5
 
 [digest]
-secs = 600.0         # every ~10 minutes the LLM updates the curated summary — usually by
-                     # appending a few sentences (plus exact edits); a full rewrite only on
-                     # compaction — and may emit up to 2 quotes, 2 claims and
-                     # 2 questions (0 of each is fine and expected)
-compact_tokens = 3600  # past transcript kept in the digest prompt, ~tokens (4 chars per
-                       # token); when the next stretch would exceed it: full rewrite and
-                       # the transcript prefix restarts. Leave ~2500 tokens of the
-                       # llama-server slot free for the rest of the prompt
+secs = 600.0         # only when Claude can't be used: every ~10 minutes the local LLM reads
+                     # the last summary plus the new transcript and updates the summary,
+                     # usually by appending a few sentences (plus exact edits), and may emit
+                     # up to 2 quotes and 2 claims (0 of each is fine and expected)
 
 [llm]
 url = "http://127.0.0.1:8080"                 # llama-server; `tl` starts it when a command needs it
@@ -44,7 +40,7 @@ timeout_secs = 300
 # keeps its own: see LLM_CTX / LLM_PARALLEL / LLM_KV there). The web UI header overrides
 # context and KV cache at runtime (data/llm-server.json); the server restarts when idle.
 ctx_size = 16384         # total context in tokens, split across the slots…
-parallel = 2             # …so each slot gets 8192; a slot needs [digest] compact_tokens + 2500
+parallel = 2             # …so each slot gets 8192; a slot needs at least 6100
 kv_cache = "f16"         # f16 | q8_0 (half the KV memory, near-lossless) | q4_0 (a quarter)
 
 [embed]
@@ -68,13 +64,13 @@ model = "claude-opus-5-5"
 effort = "medium"                  # low | medium | high | xhigh | max
 max_tokens = 8000                  # includes thinking
 timeout_secs = 300
-session_budget_usd = 1.0           # estimated before each call; calls that would exceed it are refused
-auto_escalate = true               # takeaway/hook for hits without asking
-max_auto_per_session = 12
-# The end-of-session step is `tl finalize` (or the Finalize button in the UI): it
-# reconciles the curated summary with your manual notes into the final report. Follow-up
-# questions (`tl ask`, or under the report in the UI) and finalizing again fold the
-# answers in. Both fall back on the local LLM when Claude cannot be reached.
+session_budget_usd = 2.0           # estimated before each call; calls that would exceed it are refused
+# Claude is only called when you ask. `tl finalize` (or the Finalize button in the UI) sends
+# everything the session has and writes the final report, with the questions worth asking.
+# Earlier requests start from a highlighted passage and/or a comment (`tl ask`, or the box
+# next to the transcript); finalizing again folds the answers in. The local LLM only works
+# when Claude can't be used: an offline lesson or course, no credentials, no network or no
+# credit. It isn't started otherwise.
 
 [priming]
 dir = "data/primes"

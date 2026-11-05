@@ -1,8 +1,9 @@
-//! Follow-up questions about a talk, asked after finalizing. Claude answers from the
-//! whole transcript (it fits its context, and the cached system prefix makes the next
-//! questions cheap); the local LLM, whose context is small, from the final report and
-//! the transcript lines that share the most words with the question. Every turn is
-//! stored in the session; finalizing again folds the conversation into the report.
+//! Requests about a talk, during it or after: the attendee highlights a passage and/or
+//! writes a comment. Claude answers from the whole transcript (it fits its context, and
+//! the cached system prefix makes the next requests cheap); the local LLM, whose context
+//! is small, from the report and the transcript lines that share the most words with the
+//! request. Every turn is stored in the session; finalizing folds the conversation into
+//! the report.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,28 +11,34 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::cloud::{CloudClient, session_chat};
+use crate::cloud::{self, CloudClient, session_chat};
 use crate::config::Config;
 use crate::escalate::SpeakerNames;
-use crate::finalize::{clip, conversation, local_name, report_text};
+use crate::finalize::{QUESTION_TARGET, clip, conversation, local_name, report_text};
 use crate::fmt_ts;
 use crate::llm::{JsonModel, LlamaClient};
 use crate::store::{QaRow, Store};
 
 const SYSTEM: &str = "\
-You answer an attendee's follow-up questions about a talk they attended. You receive \
-the report written after the talk, the attendee's own notes, and the transcript \
+You help an attendee with a talk they are attending or have attended. You receive the \
+report if one has been written, the attendee's own notes, and the transcript \
 (speaker-attributed and timestamped; it comes from speech recognition, so expect \
 misheard words): the whole of it, or only the excerpts that look related to the \
-question when it is too long.
+request when it is too long. The talk may still be running: the transcript then stops \
+where the talk has got to, and what has not been said yet may still come.
+
+A request carries a passage the attendee highlighted, a comment, or both.
 
 - Answer from the talk: say what the speakers said and cite the moments as [mm:ss] \
 (or [h:mm:ss]), copied from the transcript.
-- When the question needs background the talk did not give, explain it, and say that it \
+- When the request needs background the talk did not give, explain it, and say that it \
 comes from general knowledge rather than from the talk.
 - If the transcript does not settle the question, say so; never invent what was said.
 - When the attendee says the report is wrong or incomplete, check the transcript and \
 say plainly whether they are right.
+- A passage with no comment asks for something to put to the speaker: draft at most 2 \
+questions that meet the bar below, as the attendee would say them, in the language of \
+the talk; or say plainly that none is worth asking.
 - Plain text in the attendee's language: short paragraphs or simple \"- \" lists, no \
 headings. Keep it short unless asked for detail.";
 
@@ -39,13 +46,24 @@ headings. Keep it short unless asked for detail.";
 const CLOUD_MAX_TOKENS: u32 = 16_000;
 const LOCAL_MAX_TOKENS: u32 = 1_500;
 
-/// Ask `question` about the session in `db` (on Claude, or the local LLM — see
-/// `cloud::with_fallback`); the turn is stored. Returns the answer, who wrote it, and a
-/// `warning` when the local LLM stood in for Claude.
-pub fn ask(cfg: &Config, db: &Path, question: &str, use_cloud: bool) -> Result<Value> {
-    let question = question.trim();
-    if question.is_empty() {
-        bail!("empty question");
+fn system() -> String {
+    format!("{SYSTEM}\n\n{QUESTION_TARGET}")
+}
+
+/// Ask about the session in `db`, with a `comment`, a highlighted `passage` (start and end
+/// in seconds) or both (on Claude, or the local LLM — see `cloud::with_fallback`); the turn
+/// is stored. Returns the answer, who wrote it, and a `warning` when the local LLM stood
+/// in for Claude. A lesson that may not go to Claude goes to the local LLM.
+pub fn ask(
+    cfg: &Config,
+    db: &Path,
+    comment: &str,
+    passage: Option<(f64, f64)>,
+    use_cloud: bool,
+) -> Result<Value> {
+    let comment = comment.trim();
+    if comment.is_empty() && passage.is_none() {
+        bail!("highlight a passage or write a comment first");
     }
     let store = Store::open(db)?;
     let names = SpeakerNames::load(&store)?;
@@ -53,15 +71,19 @@ pub fn ask(cfg: &Config, db: &Path, question: &str, use_cloud: bool) -> Result<V
     if lines.is_empty() {
         bail!("this session has no transcript to ask about");
     }
+    let request = request_text(&store, &names, comment, passage)?;
+    let question = request.as_str();
     let history = store.qa()?;
     let context = context(&store, &names)?;
-    let ((answer, model), warning) = crate::cloud::with_fallback(
+    let use_cloud = use_cloud && cloud::policy(cfg, &store)?.is_none();
+    let ((answer, model), warning) = cloud::with_fallback(
         cfg,
         use_cloud,
         |c| claude_answer(c, &store, &context, &lines, &history, question),
         || {
             let llm = LlamaClient::connect(&cfg.llm)?;
-            let budget = llm.max_input_chars().saturating_sub(SYSTEM.len());
+            let system = system();
+            let budget = llm.max_input_chars().saturating_sub(system.len());
             let mut user = clip(&context, budget / 3);
             let earlier = conversation(&history, budget / 5);
             let room = budget.saturating_sub(user.len() + earlier.len() + question.len() + 200);
@@ -71,8 +93,8 @@ pub fn ask(cfg: &Config, db: &Path, question: &str, use_cloud: bool) -> Result<V
                 user.push_str("\nEarlier in this conversation:\n");
                 user.push_str(&earlier);
             }
-            user.push_str(&format!("\nQuestion: {question}\n"));
-            let v = llm.json("ask", SYSTEM, &user, &schema(), LOCAL_MAX_TOKENS)?;
+            user.push_str(&format!("\nRequest: {question}\n"));
+            let v = llm.json("ask", &system, &user, &schema(), LOCAL_MAX_TOKENS)?;
             let answer = v["answer"].as_str().unwrap_or_default().trim().to_string();
             if answer.is_empty() {
                 bail!("the local model gave an empty answer");
@@ -82,6 +104,41 @@ pub fn ask(cfg: &Config, db: &Path, question: &str, use_cloud: bool) -> Result<V
     )?;
     let id = store.add_qa(question, &answer, &model)?;
     Ok(json!({"id": id, "question": question, "answer": answer, "model": model, "warning": warning}))
+}
+
+/// The request as stored and sent: the highlighted passage, as the attendee sees it in
+/// the transcript, then the comment. A segment that only touches the range isn't in it.
+fn request_text(
+    store: &Store,
+    names: &SpeakerNames,
+    comment: &str,
+    passage: Option<(f64, f64)>,
+) -> Result<String> {
+    let mut s = String::new();
+    if let Some((t0, t1)) = passage {
+        let segments: Vec<_> = store
+            .segments_between(t0, t1)?
+            .into_iter()
+            .filter(|x| x.t_end > t0 && x.t_start < t1)
+            .collect();
+        if segments.is_empty() {
+            bail!("no transcript between {} and {}", fmt_ts(t0), fmt_ts(t1));
+        }
+        s.push_str("Highlighted passage:\n");
+        for x in &segments {
+            s.push_str(&format!(
+                "[{}] {}: {}\n",
+                fmt_ts(x.t_start),
+                names.name(x.slot),
+                x.text.trim()
+            ));
+        }
+        if !comment.is_empty() {
+            s.push('\n');
+        }
+    }
+    s.push_str(comment);
+    Ok(s)
 }
 
 /// Claude gets the whole transcript in the cached system prefix and the earlier turns
@@ -95,7 +152,7 @@ fn claude_answer(
     question: &str,
 ) -> Result<(String, String)> {
     let transcript: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
-    let system = format!("{SYSTEM}\n\n{context}\nTranscript:\n{}\n", transcript.join("\n"));
+    let system = format!("{}\n\n{context}\nTranscript:\n{}\n", system(), transcript.join("\n"));
     let mut messages = Vec::new();
     for t in history {
         messages.push(json!({"role": "user", "content": t.question}));
@@ -276,5 +333,37 @@ mod tests {
         assert_eq!(roles, ["user", "assistant", "user"]);
         assert!(req["output_config"].get("format").is_none());
         assert_eq!(store.cloud_calls().unwrap().len(), 1, "logged in the session");
+        let system = req["system"][0]["text"].as_str().unwrap();
+        assert!(system.contains("Worth the room's time"), "the question target is in the prefix");
+    }
+
+    #[test]
+    fn a_request_needs_a_passage_or_a_comment() {
+        let e = ask(
+            &crate::config::Config::default(),
+            std::path::Path::new("/nonexistent/session.sqlite"),
+            "   ",
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("highlight a passage"), "{e:#}");
+    }
+
+    #[test]
+    fn the_request_holds_the_passage_and_the_comment() {
+        let store = session();
+        let names = SpeakerNames::load(&store).unwrap();
+        // The range ends where the next segment starts: that one isn't highlighted.
+        let both = request_text(&store, &names, "Why small?", Some((4.0, 8.0))).unwrap();
+        assert_eq!(
+            both,
+            "Highlighted passage:\n[00:04] S0: Paging keeps them small.\n\nWhy small?"
+        );
+        let only = request_text(&store, &names, "", Some((4.0, 8.0))).unwrap();
+        assert!(only.starts_with("Highlighted passage:") && only.ends_with("small.\n"));
+        assert_eq!(request_text(&store, &names, "Why?", None).unwrap(), "Why?");
+        let e = request_text(&store, &names, "", Some((100.0, 110.0))).unwrap_err();
+        assert!(e.to_string().contains("no transcript"), "{e:#}");
     }
 }

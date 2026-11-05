@@ -1,15 +1,15 @@
-//! Cloud escalation (M5): turn flagged moments into takeaways, hooks and question drafts,
-//! and write the end-of-session debrief.
+//! Cloud escalation (M5), only when asked for by name (`tl escalate`, `tl debrief`): turn
+//! a moment into a takeaway and a hook, and write the end-of-session debrief.
 //!
 //! Payload per call: transcript excerpt (with segment ids) + matched profile chunks +
 //! speaker metadata, after a static system prefix holding my profile (prompt-cached).
-//! Results are stored as items (`takeaway`, `hook`, `question`) whose spans point back
-//! into the transcript; claims about what a speaker said are validated against it.
+//! Results are stored as items (`takeaway`, `hook`) whose spans point back into the
+//! transcript; claims about what a speaker said are validated against it.
 
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::cloud::{CloudClient, session_call};
@@ -17,7 +17,7 @@ use crate::fmt_ts;
 use crate::prime::Prime;
 use crate::profile::Profile;
 use crate::relevance::RelevanceCtx;
-use crate::store::{ItemRow, SegmentRow, SpanRefs, Store, WindowRow};
+use crate::store::{ItemRow, SegmentRow, SpanRefs, Store};
 
 const SYSTEM: &str = "\
 You are a conference companion for the person described below. They attend talks, panels \
@@ -32,23 +32,10 @@ person as \"you\".
 About the person:
 ";
 
-/// Seconds of transcript before `at` used for question drafts.
-const QUESTION_CONTEXT_SECS: f64 = 240.0;
-
 pub struct Escalator<'a> {
     client: &'a CloudClient,
     rel: Option<&'a RelevanceCtx>,
     system: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuestionDraft {
-    pub to_slot: Option<usize>,
-    pub to: String,
-    pub question: String,
-    pub why: String,
-    pub at: f64,
-    pub item_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,22 +57,6 @@ struct HookOut {
     because: String,
     #[serde(default)]
     opener: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct QuestionsOut {
-    #[serde(default)]
-    questions: Vec<QuestionOut>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QuestionOut {
-    to_slot: i64,
-    #[serde(default)]
-    segs: Vec<i64>,
-    question: String,
-    #[serde(default)]
-    why: String,
 }
 
 impl<'a> Escalator<'a> {
@@ -154,15 +125,10 @@ impl<'a> Escalator<'a> {
             "required": ["takeaway", "segs", "hook"],
             "additionalProperties": false,
         });
-        let purpose = if trigger.starts_with("auto") {
-            "escalate-auto"
-        } else {
-            "escalate"
-        };
         let r = session_call(
             self.client,
             store,
-            purpose,
+            "escalate",
             &self.system,
             &user,
             &schema,
@@ -212,163 +178,6 @@ impl<'a> Escalator<'a> {
         }
         store.set_item_escalated(item.id)?;
         Ok(ids)
-    }
-
-    /// Escalate a window's hits automatically, within the session's limits. Returns how
-    /// many items were escalated.
-    pub fn auto_window(
-        &self,
-        store: &Store,
-        window_id: i64,
-        hit_score: f64,
-        max_auto: usize,
-    ) -> Result<usize> {
-        let mut n = 0;
-        for it in store.items_in_window(window_id)? {
-            if it.escalated || !matches!(it.kind.as_str(), "claim" | "ask" | "quote") {
-                continue;
-            }
-            let capability = it.rel_str("capability_match").map(str::to_string);
-            let hit = it.for_me().unwrap_or(0.0) >= hit_score;
-            if !hit && capability.is_none() {
-                continue;
-            }
-            let (_, done) = store.cloud_spend(Some("escalate-auto"))?;
-            if done >= max_auto {
-                tracing::info!("auto escalation limit ({max_auto}) reached for this session");
-                break;
-            }
-            let trigger = match capability {
-                Some(c) => {
-                    format!("auto: the speaker asks for something your capability [{c}] covers")
-                }
-                None => format!(
-                    "auto: relevance {:.2} to your profile",
-                    it.for_me().unwrap_or(0.0)
-                ),
-            };
-            match self.escalate_item(store, it.id, &trigger) {
-                Ok(_) => n += 1,
-                Err(e) => {
-                    tracing::warn!("escalation of item {} failed: {e:#}", it.id);
-                    if e.to_string().contains("budget") {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(n)
-    }
-
-    /// Question drafts for the Q&A, from the transcript up to `at` (default: the end).
-    pub fn prep_question(&self, store: &Store, at: Option<f64>) -> Result<Vec<QuestionDraft>> {
-        let end = match at {
-            Some(t) => t,
-            None => store.last_segments(1)?.first().map_or(0.0, |s| s.t_end),
-        };
-        let segments = store.segments_between((end - QUESTION_CONTEXT_SECS).max(0.0), end)?;
-        if segments.is_empty() {
-            bail!("no transcript yet to draft a question from");
-        }
-        let names = SpeakerNames::load(store)?;
-        let mut user = String::from(
-            "Task: question.\nThe Q&A is coming up. From the recent part of the session below, \
-             draft up to two questions you could ask. Each should take 20–30 seconds to say \
-             (50–75 words), build on something a speaker actually said (cite its segments), and \
-             where natural connect to your own work or goals. to_slot: the speaker slot (n in \
-             S<n>) it is addressed to.\n",
-        );
-        user.push_str(&names.listing());
-        user.push_str("\nTranscript (most recent last):\n");
-        user.push_str(&render_segments(&segments, &names));
-        // Relevant items in range give the model a hint of what matters to me.
-        let first = segments.first().unwrap().id;
-        let notes: Vec<String> = store
-            .items()?
-            .into_iter()
-            .filter(|i| i.spans.segment_ids.first().is_some_and(|&s| s >= first))
-            .filter(|i| i.for_me().unwrap_or(0.0) >= 0.5)
-            .map(|i| format!("- ({}) {}", i.kind, i.text))
-            .collect();
-        if !notes.is_empty() {
-            user.push_str("\nItems flagged as relevant to you:\n");
-            user.push_str(&notes.join("\n"));
-            user.push('\n');
-        }
-        let context: String = segments
-            .iter()
-            .rev()
-            .take(12)
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        user.push_str(&self.chunks_for_text(&context)?);
-        let schema = json!({
-            "type": "object",
-            "properties": {"questions": {"type": "array", "items": {
-                "type": "object",
-                "properties": {
-                    "to_slot": {"type": "integer"},
-                    "segs": {"type": "array", "items": {"type": "integer"}},
-                    "question": {"type": "string"},
-                    "why": {"type": "string"},
-                },
-                "required": ["to_slot", "segs", "question", "why"],
-                "additionalProperties": false,
-            }}},
-            "required": ["questions"],
-            "additionalProperties": false,
-        });
-        let r = session_call(
-            self.client,
-            store,
-            "question",
-            &self.system,
-            &user,
-            &schema,
-            self.client.config().max_tokens,
-        )?;
-        let out: QuestionsOut = serde_json::from_value(r.value).context("question output")?;
-        let window = window_at(store, end)?;
-        let mut drafts = Vec::new();
-        for q in out.questions.into_iter().take(2) {
-            let slot = usize::try_from(q.to_slot)
-                .ok()
-                .filter(|s| segments.iter().any(|x| x.slot == *s));
-            let spans = resolve_spans(&segments, &q.segs).unwrap_or(SpanRefs {
-                segment_ids: vec![segments.last().unwrap().id],
-                t0: end,
-                t1: end,
-            });
-            let item_id = match &window {
-                Some(w) => {
-                    let mut rel = Map::new();
-                    rel.insert("why".into(), json!(q.why.trim()));
-                    rel.insert("importance".into(), json!(0.5));
-                    rel.insert("model".into(), json!(r.model));
-                    Some(store.insert_item(&ItemRow {
-                        id: 0,
-                        window_id: w.id,
-                        kind: "question".into(),
-                        text: q.question.trim().to_string(),
-                        slot,
-                        spans: spans.clone(),
-                        relevance: rel,
-                        escalated: true,
-                    })?)
-                }
-                None => None,
-            };
-            drafts.push(QuestionDraft {
-                to_slot: slot,
-                to: slot.map_or("the panel".into(), |s| names.name(s)),
-                question: q.question.trim().to_string(),
-                why: q.why.trim().to_string(),
-                at: end,
-                item_id,
-            });
-        }
-        Ok(drafts)
     }
 
     /// End-of-session debrief: ranked takeaways, hooks per speaker, follow-up actions.
@@ -534,13 +343,6 @@ impl<'a> Escalator<'a> {
         };
         Ok(render_chunks(&chunks))
     }
-
-    fn chunks_for_text(&self, text: &str) -> Result<String> {
-        match self.rel {
-            Some(rel) => Ok(render_chunks(&rel.matching_chunks(text, 3)?)),
-            None => Ok(String::new()),
-        }
-    }
 }
 
 fn render_chunks(chunks: &[&crate::profile::Chunk]) -> String {
@@ -556,17 +358,6 @@ fn render_chunks(chunks: &[&crate::profile::Chunk]) -> String {
         ));
     }
     s
-}
-
-/// The window containing `t`, else the latest one before it.
-fn window_at(store: &Store, t: f64) -> Result<Option<WindowRow>> {
-    let ws = store.windows()?;
-    Ok(ws
-        .iter()
-        .find(|w| w.t_start <= t && t <= w.t_end)
-        .or_else(|| ws.iter().rev().find(|w| w.t_start <= t))
-        .or(ws.last())
-        .cloned())
 }
 
 /// `[first, last]` segment ids → spans, if they fall inside `segments`.
@@ -702,10 +493,8 @@ mod tests {
         let client = client_for(&url, dir.path());
         let esc = Escalator::new(&client, None, None);
         let item_id = store.items().unwrap()[0].id;
-        let n = esc
-            .auto_window(&store, store.windows().unwrap()[0].id, 0.7, 5)
-            .unwrap();
-        assert_eq!(n, 1);
+        let ids = esc.escalate_item(&store, item_id, "you asked for it").unwrap();
+        assert_eq!(ids.len(), 2);
         let items = store.items().unwrap();
         assert!(items.iter().find(|i| i.id == item_id).unwrap().escalated);
         let t = items.iter().find(|i| i.kind == "takeaway").unwrap();
@@ -713,45 +502,12 @@ mod tests {
         assert_eq!(t.relevance["source_item"], json!(item_id));
         let h = items.iter().find(|i| i.kind == "hook").unwrap();
         assert!(h.text.starts_with("Grace said they need help porting ASR to Rust at 00:00; your Rust multitalker pipeline addresses it"));
-        assert_eq!(store.cloud_spend(Some("escalate-auto")).unwrap().1, 1);
+        assert_eq!(store.cloud_spend(Some("escalate")).unwrap().1, 1);
         let user = seen.lock().unwrap()[0]["messages"][0]["content"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(user.contains(&format!("#{a} [00:00] Grace (S1): We are looking")));
-        // Escalated items are not escalated again.
-        assert_eq!(
-            esc.auto_window(&store, store.windows().unwrap()[0].id, 0.7, 5)
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn question_drafts_are_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, a) = session();
-        let answer = json!({"questions": [
-            {"to_slot": 1, "segs": [a, a], "question": "Which parts of the ASR stack would you port first?", "why": "you did this"},
-            {"to_slot": 7, "segs": [999, 999], "question": "Second?", "why": ""}
-        ]});
-        let (url, _) = mock_api(vec![reply(&answer.to_string())]);
-        let client = client_for(&url, dir.path());
-        let qs = Escalator::new(&client, None, None)
-            .prep_question(&store, None)
-            .unwrap();
-        assert_eq!(qs.len(), 2);
-        assert_eq!(qs[0].to, "Grace");
-        assert_eq!(qs[1].to_slot, None, "slot 7 never spoke");
-        assert_eq!(
-            store
-                .items()
-                .unwrap()
-                .iter()
-                .filter(|i| i.kind == "question")
-                .count(),
-            2
-        );
     }
 
     #[test]

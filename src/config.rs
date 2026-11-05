@@ -147,19 +147,11 @@ impl Default for WindowConfig {
 pub struct DigestConfig {
     /// Seconds of transcript per digest.
     pub secs: f64,
-    /// Past transcript kept in the digest prompt, in ~tokens (4 characters each). Once
-    /// the next stretch would exceed it the digest compacts: full summary rewrite and
-    /// the transcript prefix restarts. Leave room for it in llama-server's per-slot
-    /// context (about 2500 more tokens: system prompt, summary, new stretch, output).
-    pub compact_tokens: usize,
 }
 
 impl Default for DigestConfig {
     fn default() -> Self {
-        Self {
-            secs: 600.0,
-            compact_tokens: 3600,
-        }
+        Self { secs: 600.0 }
     }
 }
 
@@ -267,11 +259,6 @@ pub struct CloudConfig {
     pub timeout_secs: u64,
     /// Hard cap on spend per session, in USD (estimated before each call).
     pub session_budget_usd: f64,
-    /// Escalate hits automatically (relevance above `profile.hit_score`, or an ask that
-    /// matches a capability).
-    pub auto_escalate: bool,
-    /// At most this many automatic escalations per session.
-    pub max_auto_per_session: usize,
 }
 
 impl Default for CloudConfig {
@@ -283,9 +270,7 @@ impl Default for CloudConfig {
             effort: "medium".into(),
             max_tokens: 8000,
             timeout_secs: 300,
-            session_budget_usd: 1.0,
-            auto_escalate: true,
-            max_auto_per_session: 12,
+            session_budget_usd: 2.0,
         }
     }
 }

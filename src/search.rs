@@ -160,6 +160,8 @@ pub struct CourseOverview {
     pub schedule: Vec<ScheduleSlot>,
     /// Inactive courses are not auto-assigned and are hidden from the calendar.
     pub active: bool,
+    /// An offline course's lessons don't go to Claude, unless one is explicitly allowed.
+    pub offline: bool,
 }
 
 /// Every course preset in <courses_dir>, most lessons first.
@@ -183,6 +185,7 @@ pub fn course_overview(cfg: &Config) -> Vec<CourseOverview> {
                 lessons: n,
                 schedule: c.schedule.clone(),
                 active: c.active,
+                offline: c.offline,
             }
         })
         .collect();

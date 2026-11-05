@@ -71,9 +71,12 @@ enum Cmd {
         /// Language: en, it, de, … or auto (default from config).
         #[arg(long)]
         lang: Option<String>,
-        /// No cloud calls for this session.
+        /// Mark this lesson offline: it never goes to Claude until you say otherwise.
         #[arg(long)]
         no_cloud: bool,
+        /// Allow Claude for this lesson even if its course is offline.
+        #[arg(long)]
+        allow_cloud: bool,
     },
     /// Listen to the microphone, with the web UI. Ctrl-C stops and writes the report.
     Live {
@@ -92,8 +95,12 @@ enum Cmd {
         /// Keep the captured audio as a WAV next to the session (off by default).
         #[arg(long)]
         keep_audio: bool,
+        /// Mark this lesson offline: it never goes to Claude until you say otherwise.
         #[arg(long)]
         no_cloud: bool,
+        /// Allow Claude for this lesson even if its course is offline.
+        #[arg(long)]
+        allow_cloud: bool,
         #[arg(long)]
         no_llm: bool,
         /// Terminal only: no web UI.
@@ -116,7 +123,7 @@ enum Cmd {
     Sessions,
     /// List the courses in <courses_dir>: the shared presets and their lessons.
     Courses,
-    /// Edit one course's weekly schedule and active flag.
+    /// Edit one course's weekly schedule, active flag and offline flag.
     Course {
         /// Course slug.
         slug: String,
@@ -129,11 +136,18 @@ enum Cmd {
         /// Mark the course inactive (not auto-assigned, hidden from the calendar).
         #[arg(long)]
         deactivate: bool,
+        /// Mark the course offline: its lessons never go to Claude, unless one is
+        /// explicitly allowed.
+        #[arg(long)]
+        offline: bool,
+        /// Let the course's lessons go to Claude again.
+        #[arg(long)]
+        online: bool,
     },
-    /// Run LLM extraction on windows that are pending or failed, then rewrite the report.
+    /// Run the local LLM on windows that are pending or failed, then rewrite the report.
     Extract { db: PathBuf },
-    /// Finalize a session: paste your manual notes and reconcile them with the
-    /// transcript into the final report (Claude when available, else the local LLM).
+    /// Finalize a session: paste your manual notes and write the final report (Claude
+    /// when allowed and reachable, else the local LLM).
     Finalize {
         db: PathBuf,
         /// Your manual notes (default: read from stdin when the terminal is a TTY).
@@ -146,8 +160,8 @@ enum Cmd {
         #[arg(long)]
         no_cloud: bool,
     },
-    /// Ask a follow-up question about a session (Claude reads the whole transcript; the
-    /// local LLM the parts that match). `tl finalize` again folds the answers in.
+    /// Ask about a session (Claude reads the whole transcript; the local LLM the parts
+    /// that match). `tl finalize` folds the answers in.
     Ask {
         db: PathBuf,
         question: Vec<String>,
@@ -197,13 +211,6 @@ enum Cmd {
     },
     /// Takeaway (and hook) from Claude for one item.
     Escalate { db: PathBuf, item: i64 },
-    /// Draft questions for the Q&A from the transcript up to --at (default: the end).
-    Question {
-        db: PathBuf,
-        /// Seconds into the session.
-        #[arg(long)]
-        at: Option<f64>,
-    },
     /// End-of-session debrief from Claude, then rewrite the report.
     Debrief { db: PathBuf },
     /// What was sent to the cloud for a session, and what it cost.
@@ -398,6 +405,7 @@ fn main() -> Result<()> {
             course,
             lang,
             no_cloud,
+            allow_cloud,
         } => {
             let prime = resolve_prime(&cfg, prime.as_deref())?;
             // A prime that belongs to a course (`tl prime --course`, or `--prime
@@ -415,6 +423,7 @@ fn main() -> Result<()> {
                     course,
                     language: lang,
                     no_cloud,
+                    allow_cloud,
                 },
             )?;
             print_outcome(&out);
@@ -426,6 +435,7 @@ fn main() -> Result<()> {
             lang,
             keep_audio,
             no_cloud,
+            allow_cloud,
             no_llm,
             no_ui,
             yes,
@@ -495,6 +505,7 @@ fn main() -> Result<()> {
                 language: lang,
                 no_llm,
                 no_cloud,
+                allow_cloud,
                 keep_audio,
                 echo: no_ui,
                 resume: resume.is_some(),
@@ -646,9 +657,14 @@ fn main() -> Result<()> {
             schedule,
             activate,
             deactivate,
+            offline,
+            online,
         } => {
             if activate && deactivate {
                 bail!("--activate and --deactivate are mutually exclusive");
+            }
+            if offline && online {
+                bail!("--offline and --online are mutually exclusive");
             }
             let mut c = Course::load(&cfg, &slug)?
                 .with_context(|| format!("no course {slug:?} in {}", cfg.storage.courses_dir.display()))?;
@@ -664,23 +680,29 @@ fn main() -> Result<()> {
                 c.set_active(&cfg, false)?;
                 println!("active    no (not auto-assigned, hidden from the calendar)");
             }
-            if schedule.is_none() && !activate && !deactivate {
-                println!("{}  ·  {}  {}", c.slug, c.title, if c.active { "active" } else { "inactive" });
+            if offline {
+                c.set_offline(&cfg, true)?;
+                println!("offline   yes (its lessons never go to Claude, unless one is allowed)");
+            }
+            if online {
+                c.set_offline(&cfg, false)?;
+                println!("offline   no");
+            }
+            if schedule.is_none() && !activate && !deactivate && !offline && !online {
+                println!(
+                    "{}  ·  {}  {}{}",
+                    c.slug,
+                    c.title,
+                    if c.active { "active" } else { "inactive" },
+                    if c.offline { ", offline" } else { "" }
+                );
                 println!("  schedule  {}", c.schedule_text());
             }
         }
         Cmd::Extract { db } => {
             talk_listener::model_servers::ensure_for_work()?;
             let mut store = Store::open(&db)?;
-            let meta = store.session()?;
-            let prime: Option<Prime> = serde_json::from_value(meta.event_meta).ok();
-            // Digests write confident mistranscription corrections back into the
-            // lesson's course preset.
-            let course = meta
-                .course
-                .as_deref()
-                .and_then(|slug| Course::load(&cfg, slug).ok().flatten());
-            let analyzer = Analyzer::new(&cfg, true, true, prime, course)?;
+            let analyzer = Analyzer::for_session(&cfg, &store)?;
             let Some(llm) = &analyzer.llm else {
                 bail!("llama-server not reachable at {}", cfg.llm.url);
             };
@@ -740,7 +762,7 @@ fn main() -> Result<()> {
             question,
             no_cloud,
         } => {
-            let a = talk_listener::ask::ask(&cfg, &db, &question.join(" "), !no_cloud)?;
+            let a = talk_listener::ask::ask(&cfg, &db, &question.join(" "), None, !no_cloud)?;
             if let Some(w) = a["warning"].as_str() {
                 println!("warning: {w}");
             }
@@ -769,6 +791,15 @@ fn main() -> Result<()> {
             hooks,
             out,
         } => {
+            // An offline course stays off Claude here too.
+            let offline = match &course {
+                Some(slug) => Course::load(&cfg, slug)?.is_some_and(|c| c.offline),
+                None => false,
+            };
+            if offline && (cloud || hooks) {
+                println!("course is offline: reading with the local LLM, no Claude hooks");
+            }
+            let hooks = hooks && !offline;
             let req = PrimeRequest {
                 title,
                 urls,
@@ -779,7 +810,7 @@ fn main() -> Result<()> {
                 course: course.clone(),
                 cloud_hooks: hooks,
             };
-            let use_cloud = cloud || cfg.priming.use_cloud;
+            let use_cloud = !offline && (cloud || cfg.priming.use_cloud);
             let model: Box<dyn JsonModel> = if use_cloud {
                 Box::new(CloudClient::require(&cfg)?)
             } else {
@@ -842,16 +873,6 @@ fn main() -> Result<()> {
             }
             write_report(&db, &store)?;
         }
-        Cmd::Question { db, at } => {
-            let store = Store::open(&db)?;
-            let analyzer = Analyzer::new(&cfg, false, true, None, None)?;
-            let esc = analyzer
-                .escalator()
-                .context("no Anthropic credentials (ANTHROPIC_API_KEY)")?;
-            for q in esc.prep_question(&store, at)? {
-                println!("To {}: {}\n  ({})\n", q.to, q.question, q.why);
-            }
-        }
         Cmd::Debrief { db } => {
             let store = Store::open(&db)?;
             let analyzer = Analyzer::new(&cfg, false, true, None, None)?;
@@ -872,10 +893,13 @@ fn main() -> Result<()> {
             for c in &calls {
                 total += c.cost_usd;
                 println!(
-                    "{}  {:<14} {:<18} in {:>6} (cache read {:>6}, write {:>6})  out {:>5}  ${:.4}{}",
+                    "{}  {:<14} {:<18} {:>5}  in {:>6} (cache read {:>6}, write {:>6})  out {:>5}  ${:.4}{}",
                     &c.at[..19.min(c.at.len())],
                     c.purpose,
                     c.model,
+                    c.duration_secs
+                        .map(|s| format!("{s:.0} s"))
+                        .unwrap_or_else(|| "-".into()),
                     c.input_tokens,
                     c.cache_read,
                     c.cache_write,
@@ -1067,11 +1091,8 @@ fn print_outcome(out: &pipeline::ProcessOutcome) {
             out.llm.tokens_per_sec()
         );
     }
-    if out.llm.relevance_hits + out.llm.escalated > 0 {
-        println!(
-            "for me    {} hits, {} sent to Claude",
-            out.llm.relevance_hits, out.llm.escalated
-        );
+    if out.llm.relevance_hits > 0 {
+        println!("for me    {} hits", out.llm.relevance_hits);
     }
     println!("database  {}", out.db_path.display());
     println!("report    {}", out.report_path.display());

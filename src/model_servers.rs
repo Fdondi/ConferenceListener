@@ -55,9 +55,9 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 pub const KV_TYPES: &[&str] = &[
     "f16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl", "bf16", "f32",
 ];
-/// Per-slot context a digest needs beyond `[digest] compact_tokens`: system prompt,
-/// summary, mode line and output.
-const DIGEST_HEADROOM: u32 = 2500;
+/// Per-slot context a digest needs: system prompt, summary, a stretch of transcript and
+/// the output.
+const MIN_SLOT_TOKENS: u32 = 6100;
 /// Qwen3-4B-2507 is trained for far more; past this the KV cache alone is gigabytes.
 const MAX_CTX: u32 = 131_072;
 
@@ -102,7 +102,7 @@ impl LlmSettings {
         a
     }
 
-    fn validate(&self, cfg: &Config) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if !KV_TYPES.contains(&self.kv_cache.as_str()) {
             bail!(
                 "unknown KV cache type {:?} ({})",
@@ -117,16 +117,13 @@ impl LlmSettings {
             bail!("context {} is over the {MAX_CTX}-token limit", self.ctx_size);
         }
         let slot = self.ctx_size / self.parallel;
-        let need = cfg.digest.compact_tokens as u32 + DIGEST_HEADROOM;
-        if slot < need {
+        if slot < MIN_SLOT_TOKENS {
             bail!(
-                "{} tokens per slot ({} over {} slots) is less than a digest needs ({need}: \
-                 [digest] compact_tokens {} + {DIGEST_HEADROOM}); raise the context, use \
-                 fewer slots or lower compact_tokens",
+                "{} tokens per slot ({} over {} slots) is less than a digest needs \
+                 ({MIN_SLOT_TOKENS}); raise the context or use fewer slots",
                 slot,
                 self.ctx_size,
-                self.parallel,
-                cfg.digest.compact_tokens
+                self.parallel
             );
         }
         Ok(())
@@ -279,7 +276,7 @@ impl Drop for Lock {
 
 /// Remember `cfg` so later LLM and embedding calls can start the local servers.
 pub fn install(cfg: &Config) {
-    if let Err(e) = llm_settings(cfg).validate(cfg) {
+    if let Err(e) = llm_settings(cfg).validate() {
         tracing::warn!("local LLM settings: {e:#}");
     }
     let _ = CONFIG.set(cfg.clone());
@@ -299,7 +296,7 @@ pub fn llm_settings(cfg: &Config) -> LlmSettings {
 
 /// Save new local LLM settings and apply them (see [`apply_llm_settings`]).
 pub fn set_llm_settings(cfg: &Config, s: &LlmSettings) -> Result<Applied> {
-    s.validate(cfg)?;
+    s.validate()?;
     let path = settings_path(cfg);
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -1005,7 +1002,7 @@ mod tests {
         let s = LlmSettings::from_config(&cfg.llm);
         // The defaults reproduce the flags used before they were configurable.
         assert_eq!(s.args().join(" "), "-ngl 99 -c 16384 -np 2 -t 2");
-        s.validate(&cfg).unwrap();
+        s.validate().unwrap();
         let q = LlmSettings {
             kv_cache: "q8_0".into(),
             ..s.clone()
@@ -1015,14 +1012,14 @@ mod tests {
             kv_cache: "q3".into(),
             ..s.clone()
         };
-        assert!(bad_kv.validate(&cfg).is_err());
-        // 8192 over 2 slots leaves 4096 per slot, under compact_tokens + headroom.
+        assert!(bad_kv.validate().is_err());
+        // 8192 over 2 slots leaves 4096 per slot, under what a digest needs.
         let small = LlmSettings {
             ctx_size: 8192,
             ..s.clone()
         };
-        assert!(small.validate(&cfg).is_err());
-        assert!(LlmSettings { parallel: 0, ..s }.validate(&cfg).is_err());
+        assert!(small.validate().is_err());
+        assert!(LlmSettings { parallel: 0, ..s }.validate().is_err());
     }
 
     #[test]

@@ -30,6 +30,65 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.18.3] — 2026-11-05
+- Agent: claude
+- Conversation/turn: 9/8
+- Changed: added `finalize-speed-findings.md`, the findings on getting Finalize under 60 s
+  (clean-up test with Haiku and Sonnet, costs, caching, transcriber confidence), to finish
+  later. No code changes.
+
+## [0.18.2] — 2026-11-05
+- Agent: claude
+- Conversation/turn: 9/2
+- Changed: not compiled or run when written.
+  - **Notes typed at the start of a lesson are kept.** `run_session` saved them only on a
+    resume (`!fresh`), so a new lesson lost them and a resume overwrote its stored notes.
+    It now saves them on a new lesson only, as its comment said.
+  - **Each session's Claude call records how long it took**, retries included: new
+    `cloud_call.duration_secs` (schema 9), shown by `tl cloud-log` and in the log line. No
+    call was timed before, so the aim of under 60 s couldn't be checked.
+
+## [0.18.1] — 2026-11-05
+- Agent: mistral
+- Conversation/turn: 8/5
+- Changed: the Courses-tab calendar blocks and the per-course "Schedule:" line now
+  include the day of the week (`Mon 14:00–16:00`), not just the time.
+
+## [0.18.0] — 2026-11-05
+- Agent: claude
+- Conversation/turn: 9/1
+- Changed: Opus on request, the local LLM only when Claude can't be used, and transcript
+  removal. Not compiled or run when written: run `cargo test` when no session is live.
+  - **No automatic Claude calls.** Removed `auto_escalate`, `max_auto_per_session`,
+    `auto_window` and the live Analyzer's cloud client. Claude runs on Finalize, on a
+    request (highlight and/or comment), and on explicit CLI commands. Default
+    `session_budget_usd` goes from 1 to 2.
+  - **Who may use Claude.** `cloud::policy` (evaluated at call time, enforced in
+    `session_exchange`) combines the lesson's new `cloud_override` (schema 8), the course's
+    new `offline` flag, `[cloud] enabled` and the header's "Local model", which now also
+    stops Finalize. A missing or unreadable course file blocks too. New: `/api/course/offline`,
+    `/api/session/cloud`, `tl course --offline/--online`, `--allow-cloud` on `tl live` and
+    `tl process`. Priming an offline course stays local.
+  - **The local LLM stays off when it isn't needed.** `cloud::reachable` really checks
+    `GET /v1/models` (cached 30 s); `cloud::route` gives Claude or Local(why). Sessions start
+    the servers only on Local; the worker asks at each tick, so a dropped network catches up
+    and a returning one stops. "Out of credit" also falls back, since `/v1/models` still
+    succeeds then.
+  - **Local digests.** The prompt is the last summary plus the new stretch; the past-transcript
+    prefix and `[digest] compact_tokens` are gone (each slot now needs 6100 tokens). No more
+    questions from the local LLM. Summaries appear between stretches in the After tab and the
+    report's transcript.
+  - **Finalize.** Claude writes everything with no digest needed: `summary`, `questions`
+    (`QUESTION_TARGET`, at most 4, none is valid), `quotes`, `key_points` with `at`, `speakers`,
+    `corrections`, from the transcript, profile, marks, notes and conversation. Old reports
+    still display. Finalize waits for the pipeline to drain. Long requests get a scaled
+    timeout, so a billed reply isn't cut off.
+  - **Requests.** `ask` takes an optional highlighted passage; `/api/ask` takes `comment`, `t0`,
+    `t1`. Removed `/api/question`, `/api/escalate`, `prep_question`, `tl question` and the
+    "Ask Claude" button on items. The composer is in the During and After tabs.
+  - **Removal.** New `src/removal.rs` and `/api/session/remove` (dry run by default), plus
+    "Go to mm:ss" and a removal panel in the After tab.
+
 ## [0.17.3] — 2026-11-04
 - Agent: mistral
 - Conversation/turn: 8/4
