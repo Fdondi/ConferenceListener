@@ -12,6 +12,7 @@ pub mod audio;
 pub mod bench;
 pub mod cloud;
 pub mod config;
+pub mod course;
 pub mod embed;
 pub mod escalate;
 pub mod finalize;

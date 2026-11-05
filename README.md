@@ -93,7 +93,7 @@ The profile has a short summary plus 10–20 themes. Each theme has a kind (`int
 
 ```sh
 tl prime --url https://conf.example/sessions/inference-panel --rules-url https://conf.example/code-of-conduct \
-         --speaker "Ada Lovelace, Analytical Engines" [--lang it] [--cloud] [--hooks]
+         --speaker "Ada Lovelace, Analytical Engines" [--lang it] [--cloud] [--hooks] [--course probabilistic-ai]
 ```
 
 This writes `data/primes/<title>.json` with the abstract, speakers and the recording rules. The rules are the model's reading **plus the verbatim sentences from the pages**. The verdict is forced to "unclear" when the pages say nothing, and an organiser's video is not treated as permission for you to record. Fields the pages don't support (affiliations, dates) are dropped rather than guessed.
@@ -102,10 +102,13 @@ Priming also picks up to 100 vocabulary words: topical words from the pages that
 
 With a profile, priming also builds a "worth talking to" shortlist from speaker bios. `--hooks` asks Claude for a reason and an opening line per speaker.
 
+**Courses.** The data model is course → lesson → recording: a *course* is a high-level topic whose *lessons* (one database each) share an offline preset, and a *lesson* groups its *recordings* (capture runs). `tl prime --course <slug>` opens or extends the course's preset in `data/courses/<slug>.json` (vocabulary, expected speakers, languages); the next lesson on the same topic starts with `tl live --course <slug>` and reuses it — no pages to re-fetch. The loop closes online: when the digest model is confident that a word was mistranscribed, the correction is saved into the preset, so future lessons in the course transcribe it right.
+
 ### 3. During the talk
 
 ```sh
 tl live --prime data/primes/inference-panel.json      # web UI at http://127.0.0.1:7878, Ctrl-C to stop
+tl live --course probabilistic-ai                     # a lesson in a course: reuses its shared preset
 tl live --no-ui --title "Hallway chat" --lang auto     # terminal only, prints the transcript
 tl serve                                              # UI only: prepare, start and stop sessions from the browser
 ```
@@ -133,6 +136,8 @@ tl debrief    data/sessions/<id>.sqlite                    # ranked takeaways, w
 tl cloud-log  data/sessions/<id>.sqlite [--full]           # what was sent to Claude and what it cost
 tl search     data/sessions/<id>.sqlite speculative decoding
 tl search     all speculative decoding                     # every session
+tl sessions                                                # lessons grouped by course, with their recordings
+tl courses                                                 # the course presets and their lessons
 tl speaker    data/sessions/<id>.sqlite 2 "Ada Lovelace"   # manual slot → name (wins over intros)
 tl report     data/sessions/<id>.sqlite -o -               # re-render the report
 tl eval relevance data/sessions/<id>.sqlite -k 10           # precision@10 of "for me" against your labels
@@ -251,6 +256,7 @@ src/cloud.rs        Claude Messages API client: model choice, caching, structure
                     log, local fallback
 src/escalate.rs     takeaways, hooks, question drafts, debrief
 src/prime.rs        event pages → speakers, recording rules (verbatim), shortlist
+src/course.rs       course presets (data/courses/<slug>.json): shared vocabulary, speakers, languages, corrections
 src/pipeline.rs     session runner for files and the microphone; Analyzer (extract → relevance → escalate)
 src/server.rs       local web UI + JSON API; src/ui/index.html
 src/search.rs       session listing and cross-session search
@@ -264,6 +270,10 @@ src/bench/          RTF, DER (+RTTM), WER, ASR/LLM contention
 cargo test                                               # unit tests (incl. a mock Claude API and the web API), no models needed
 TL_MODELS_DIR=models cargo test --release -- --ignored   # end to end on the first 60 s of real audio
 ```
+
+See [TESTING.md](TESTING.md) for the quirks of the ignored e2e test (required env
+vars, which models it actually needs, expected runtime) and for the rule about
+never running tests while a live session owns the GPU.
 
 ## Model licences
 

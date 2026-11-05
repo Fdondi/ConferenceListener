@@ -48,6 +48,9 @@ pub fn render(store: &Store) -> Result<String> {
     if let Some(src) = &meta.source_path {
         writeln!(md, "- **Source:** `{src}` ({})", meta.source_mode)?;
     }
+    if let Some(c) = &meta.course {
+        writeln!(md, "- **Course:** `{c}` (the preset shared with the course's lessons)")?;
+    }
     writeln!(md, "- **Processed:** {}", meta.started_at)?;
     if let Some(d) = meta.duration_secs {
         writeln!(md, "- **Duration:** {}", fmt_ts(d))?;
@@ -123,7 +126,12 @@ pub fn render(store: &Store) -> Result<String> {
     // Final reconciled report (finalize pass), or the cloud debrief for older sessions.
     if let Some(f) = &final_report {
         writeln!(md, "## Final\n")?;
-        if let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty()) {
+        // The local fallback writes a summary; the cloud writes the organized talk
+        // (rendered as its own section below). Show the summary here only when there
+        // is no organized version.
+        if f["organized"].as_str().is_none()
+            && let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty())
+        {
             writeln!(md, "{s}\n")?;
         }
         if let Some(kps) = f["key_points"].as_array().filter(|a| !a.is_empty()) {
@@ -208,6 +216,11 @@ pub fn render(store: &Store) -> Result<String> {
                 writeln!(md, "- [ ] {}", fu.as_str().unwrap_or(""))?;
             }
             writeln!(md)?;
+        }
+        // The organized talk: the full account, cleaned up and structured (cloud pass).
+        if let Some(o) = f["organized"].as_str().filter(|s| !s.is_empty()) {
+            writeln!(md, "## The talk, organized\n")?;
+            writeln!(md, "{o}\n")?;
         }
     } else if let Some(d) = store.debrief()? {
         writeln!(md, "## Debrief\n")?;
@@ -647,6 +660,37 @@ mod tests {
         assert!(md.contains("**Quotes**\n\n> Needs Rust help"));
         assert!(md.contains("- [ ] Email S1"));
         assert!(md.contains("## My notes\n\nAda wants Rust; email her?"));
+        assert!(!md.contains("## Summary"), "final replaces the running summary");
+    }
+
+    #[test]
+    fn final_report_with_organized_talk_renders_it_as_its_own_section() {
+        let mut s = Store::create_in_memory(&meta()).unwrap();
+        let a = s
+            .insert_segment(&seg(1, 0.0, 4.0, "We need Rust help."))
+            .unwrap();
+        let w = s.insert_window(0.0, 4.0, a, a).unwrap();
+        let mut ask = item(w, "claim", "Needs Rust help", vec![a], 0.6);
+        ask.slot = Some(1);
+        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", &[ask])
+            .unwrap();
+        let id = s.items().unwrap()[0].id;
+        s.set_final_report(&serde_json::json!({
+            "organized": "## Intro\n\n[00:00] S1: We need Rust help.",
+            "key_points": [{"text": "Offer help.", "item_ids": [id], "source": "transcript"}],
+            "explanations": [],
+            "keep_quotes": [],
+            "keep_questions": [],
+            "follow_ups": []
+        }))
+        .unwrap();
+        let md = render(&s).unwrap();
+        // The organized talk gets its own section, after the Final block.
+        assert!(md.contains("## The talk, organized\n\n## Intro\n\n[00:00] S1: We need Rust help."));
+        // No summary line in the Final section (organized replaces it).
+        assert!(!md.contains("## Final\n\nAda asked"), "no summary when organized is present");
+        // Key points still render.
+        assert!(md.contains("1. Offer help. [00:00]"));
         assert!(!md.contains("## Summary"), "final replaces the running summary");
     }
 

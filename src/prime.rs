@@ -41,6 +41,9 @@ pub struct Prime {
     /// [`VOCAB_MAX`]): the pipeline corrects near misses toward them and counts their
     /// use per `topic_tag`.
     pub vocabulary: Vec<String>,
+    /// Course this preparation belongs to: the preset shared with the course's other
+    /// lessons (`tl prime --course`). Lessons started with this prime join the course.
+    pub course: Option<String>,
     /// Which model extracted the details.
     pub extracted_by: String,
 }
@@ -86,6 +89,9 @@ pub struct PrimeRequest {
     pub languages: Vec<String>,
     /// Topic tag for the vocabulary tally (default: the title's slug).
     pub tag: Option<String>,
+    /// Open or extend this course's shared preset with the primed vocabulary and
+    /// speakers (`tl prime --course <slug>`).
+    pub course: Option<String>,
     /// Draft "talk to X about Y" hooks with Claude (needs credentials).
     pub cloud_hooks: bool,
 }

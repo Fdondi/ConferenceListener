@@ -259,6 +259,20 @@ impl CloudClient {
         if !cfg.cloud.enabled || choice(cfg).is_local() {
             return Ok(None);
         }
+        Self::build(cfg)
+    }
+
+    /// As `from_config`, but ignores the local-model choice: for calls that must go
+    /// to the cloud when it is reachable (the finalize pass). The local LLM is only
+    /// a last resort there — its context is too small for the full transcript.
+    pub fn from_config_force_cloud(cfg: &Config) -> Result<Option<Self>> {
+        if !cfg.cloud.enabled {
+            return Ok(None);
+        }
+        Self::build(cfg)
+    }
+
+    fn build(cfg: &Config) -> Result<Option<Self>> {
         let Some(auth) = find_auth() else {
             return Ok(None);
         };

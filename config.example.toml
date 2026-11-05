@@ -37,7 +37,7 @@ compact_tokens = 3600  # past transcript kept in the digest prompt, ~tokens (4 c
 [llm]
 url = "http://127.0.0.1:8080"                 # llama-server; `tl` starts it when a command needs it
 model = "Qwen3-4B-Instruct-2507-Q4_K_M"      # label only; llama-server reports the real one
-max_tokens = 700
+max_tokens = 3000
 temperature = 0.2
 timeout_secs = 300
 # Launch settings for the llama-server `tl` starts (one started by scripts/start-servers.sh
@@ -91,3 +91,4 @@ bind = "127.0.0.1:7878"  # keep it on localhost
 
 [storage]
 sessions_dir = "data/sessions"
+courses_dir = "data/courses"  # course presets shared by a course's lessons

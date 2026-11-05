@@ -30,6 +30,216 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.17.3] — 2026-11-04
+- Agent: mistral
+- Conversation/turn: 8/4
+- Changed: courses can now have a weekly schedule and an active flag.
+  `Course` gained `schedule: Vec<ScheduleSlot>` (day-of-week + HH:MM start/end,
+  repeatable) and `active` (default true; old preset files read back as active).
+  `tl course <slug> --schedule "Mon 14:00-16:00, Wed 14:00-16:00"` sets it,
+  `--activate`/`--deactivate` toggle the flag; `tl courses` shows both. When `tl
+  live` gets neither `--course` nor `--prime`, it auto-assigns the active course
+  whose slot contains now or starts within 30 min (`course::course_for_now`) and
+  primes the lesson from it. The web UI gets a weekly calendar in the Courses tab
+  (inactive courses hidden), Schedule…/Activate buttons per course, a
+  `/api/course/now` pre-selection in the Before tab with an "auto-assigned —
+  confirm or change" note, and `/api/live/start` auto-assigns too, reporting
+  `course_auto` in the response. New endpoints: `/api/course/schedule`,
+  `/api/course/active`. Unit tests added for schedule parsing/matching and
+  `course_for_now` (not run here — no heavy builds while a session may own the GPU).
+
+## [0.17.2] — 2026-11-04
+- Agent: mistral
+- Conversation/turn: 8/3
+- Changed: `--prime <slug>` is now a real alias of `--course <slug>`: when the loaded
+  prime carries a course (a slug-resolved preset, or a `tl prime --course` file) and
+  `--course` was not given, `tl process`/`tl live` also set the lesson's course, so
+  the session is grouped under the course and the digest/correction loop runs —
+  matching what the web UI already did. An explicit `--course` still wins.
+
+## [0.17.1] — 2026-11-04
+- Agent: mistral
+- Conversation/turn: 8/2
+- Changed: `--prime` now also accepts a course slug, not just a file path: when the
+  value is not an existing file and is a valid slug, `tl process`/`tl live` load the
+  course preset from `<courses_dir>/<slug>.json` (the file name `tl courses` shows)
+  via `Course::prime_for_lesson`, so the lesson joins the course. An existing file
+  always wins over a slug; `--help` text updated for both subcommands.
+
+## [0.17.0] — 2026-11-04
+- Agent: mistral
+- Conversation/turn: 8/1
+- Changed: `tl live --help` now explains `--prime` (previously undocumented there):
+  the priming file from `tl prime` seeds speaker names, language, recording rules
+  shown before capture, and topic vocabulary for ASR correction.
+
+## [0.16.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 7/1
+- Changed: web UI After tab — while the session is still recording, the Finalize
+  button now reads "Stop & finalize" (or "Stop & finalize without your notes" when
+  the notes field is empty) so it is clear it also stops recording; the label
+  updates with the live status. The busy text on that button is now "Compiling
+  report…" (or "Stopping & compiling report…" while live) instead of
+  "Reconciling…"/"Stopping…".
+
+## [0.15.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 6/1
+- Changed: added `TESTING.md` documenting the two test tiers, the golden rule
+  (never run tests while a live session owns the GPU), and the quirks of the
+  ignored e2e test `process_first_minute_without_llm` (mandatory `TL_MODELS_DIR`,
+  optional `TL_TEST_AUDIO`, only ASR + diar models needed since `no_llm: true`,
+  one-time downloads, ~1–2 min warm runtime, what it asserts); referenced it
+  from the README "Tests" section.
+
+## [0.14.4] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/7
+- Changed: test fix — in `server::tests::sessions_and_courses_can_be_renamed` the
+  assertion read `d["event"]["course"]`, but `/api/session` nests the stored priming at
+  `meta.event` (`d["meta"]["event"]`); the code was right, the assertion path was wrong.
+
+## [0.14.3] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/6
+- Changed: compile fix — the `SessionMeta` initializer in `pipeline.rs` (new live
+  session) was missing the `kept_unassigned` field added in 0.14.2; a fresh session is
+  never kept-unassigned, so it is `false`. All other initializers use
+  `..Default::default()`.
+
+## [0.14.2] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/5
+- Changed: the bottom list on the Courses page no longer holds every unassigned session.
+  Only sessions explicitly moved there with "Keep unassigned" appear under "Kept
+  unassigned"; sessions that were never assigned a course stay in the top list of the
+  assign panel, as before. The distinction is a new `session.kept_unassigned` flag
+  (schema v7 + migration), set by `POST /api/sessions/course` when `course` is null and
+  cleared when the lesson joins a course (`Store::set_kept_unassigned`), exposed on
+  each lesson in `/api/courses` and used by the Courses tab to split the two lists.
+
+## [0.14.1] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/4
+- Changed: clicking a session's title in the Courses tab now opens its summary in a
+  pop-up overlay instead of switching to the After tab. While a session is live,
+  `/api/status` polling keeps re-selecting the running session, so the After tab cannot
+  show another session; the pop-up fetches `/api/session` on its own and leaves the
+  selected session, the tab and the live feed untouched. The pop-up shows the final
+  report (or the curated summary so far), marked moments, session stats, an
+  "Export Markdown" link, "Open in After tab" (for when nothing is recording), and
+  closes via the button, the backdrop or Escape.
+
+## [0.14.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 6/2
+- Changed: raised the LLM `max_tokens` default (output budget for digest/structured JSON
+  calls) from 700 to 3000 in `src/config.rs` and `config.example.toml`, so long digest
+  stretches no longer fail with "output truncated at max_tokens".
+
+## [0.13.2] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/3
+- Changed: from the Courses tab you can now open a session's summary (clicking the
+  session's title opens it in the After tab) and rename things: each session row has a
+  "Rename" button, each course panel a "Rename…" button (title and/or slug). New
+  endpoints `/api/session/title` (new `Store::set_title`) and `/api/course/rename` (new
+  `Course::rename`: a slug change moves the preset file and re-points the course's
+  lessons via `Store::set_course`, which now also records the course into an empty
+  `event_meta`). The Courses tab's intro explains the new actions.
+
+## [0.13.1] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/2
+- Changed: the Courses page now shows the weekday of each session's date ("Thu
+  2026-10-30 14:38", computed in the timestamp's own timezone) in the course lesson
+  lists and in the unassigned list — which day of the week it was is the best hint at
+  which course a session might have belonged to. The assign action gained a third
+  target, "Keep unassigned", and every session row (in courses and unassigned) is now
+  tickable, so sessions can be moved out of a course too; the sessions without a course
+  are shown in their own "Not in a course" list at the bottom of the page instead of
+  inside the assign panel. No backend change: `POST /api/sessions/course` already
+  accepted `course: null`.
+
+## [0.13.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 5/1
+- Changed: new "Courses" page in the web UI (tab between After and Search). It reviews
+  the existing courses — each with its lessons, preset size, recording-rules verdict and
+  pages — and lists the sessions that have no course yet (a recording always belongs to
+  its session; a session without a course happens when there was no time to prepare one
+  before listening). One or more of those sessions can be assigned to an existing course
+  or to a newly opened one, and a lesson can be removed from its course again. New
+  endpoints: `/api/course/create` (opens an empty preset via `Course::create`, extendable
+  later by "Prepare course") and `/api/sessions/course` (sets or clears the `course` of a
+  batch of sessions via the new `Store::set_course`, which also keeps the stored priming's
+  `course` field in sync).
+
+## [0.12.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 4/1
+- Changed: the During feed and the After "Moments" list now have sub-tabs by item kind
+  (All / Claims / Questions / Quotes / Hooks & takeaways, with counts); window "asks"
+  and digest "questions" share the Questions tab, "takeaway"/"hook" pairs share Hooks &
+  takeaways. The selection persists in localStorage; Moments now also includes
+  hook/takeaway items so that tab is reachable after escalations.
+
+## [0.11.0] — 2026-10-30
+- Agent: mistral
+- Conversation/turn: 3/1
+- Changed: the Before tab is now "Prepare course" instead of "prepare session". The
+  event URLs, the recording rules (code of conduct) and the vocabulary are per-course,
+  not per-session: they are stored in the course preset (`data/courses/<slug>.json`,
+  which now also keeps the pages, rules, abstract and shortlist) and shown in the
+  Before tab, vocabulary included. "Start listening" now selects a course — the picker
+  lists every prepared course, where the saved preparations used to appear — and takes
+  only session data: an optional title, notes, and the speakers present (chosen from
+  the course's speaker list, plus temporary per-session additions); the date stays
+  automatic. New endpoints `/api/course-list`, `/api/course` and `/api/course/prepare`
+  replace `/api/primes` and `/api/prime`; `/api/live/start` builds the lesson's priming
+  from the course (`Course::prime_for_lesson`) and stores session notes at creation.
+
+## [0.10.0] — 2026-10-28
+- Agent: mistral
+- Conversation/turn: 2/1
+- Changed: rewrote the closing pass (`finalize`). It now goes directly to the cloud
+  (the local LLM is only a last resort when the cloud is not an option), receives the
+  full transcript plus the last curated summary, and writes the **organized talk** —
+  the complete account of what was said, cleaned of filler words (eemh, uhm, false
+  starts), structured with section headings, with speaker attribution and timestamps
+  kept. It is not a summary: minimal loss of information. The report renders it as
+  "The talk, organized". The local fallback keeps the old summary shape (its context
+  is too small for the full transcript).
+
+## [0.9.1] — 2026-10-28
+- Agent: mistral
+- Conversation/turn: 1/2
+- Changed: fixed the `course` unit tests. `course_json_roundtrip` recorded a
+  correction in memory but never saved the preset before loading it back, so it
+  compared against the pre-correction file. The course tests also shared one temp
+  directory while running in parallel and could see each other's files; each test
+  now gets its own, which also removes an unused-variable warning.
+
+## [0.9.0] — 2026-10-28
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: the data model is now course → lesson → recording (see "Storage and search"
+  in `talk-listener-plan.md`). A course (`data/courses/<slug>.json`, `[storage]
+  courses_dir`) is a high-level topic whose lessons share one offline preset: `tl prime
+  --course <slug>` opens or extends it from the event pages, and `tl live --course
+  <slug>` or `tl process --course <slug>` starts a new lesson that reuses the preset
+  without re-priming (a prime file that names a course also attaches the lesson to it;
+  the preset feeds the post-ASR vocabulary bias, the digest prompt's expected speakers
+  and the language hint). The digest model can now return `corrections` (heard →
+  intended, with confidence); grounded ones at ≥ 0.8 confidence are saved into the
+  course preset, so future lessons in the same course transcribe them right. Lessons
+  record their course (schema v6, `session.course`; older databases are migrated on
+  open). Past data is browsable by course: `tl sessions` groups lessons under their
+  course, the new `tl courses` lists the presets (words primed vs confirmed online),
+  `/api/courses` serves the same grouping, the web UI's session picker is grouped by
+  course, and the Markdown report names the course.
+
 ## [0.8.0] — 2026-10-28
 - Agent: claude
 - Conversation/turn: 1/3 (turns 1–2 were analysis only, no changes)

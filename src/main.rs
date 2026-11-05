@@ -10,6 +10,7 @@ use parakeet_rs::sortformer::DiarizationConfig;
 use talk_listener::bench::{self, diar::Profile as DiarProfile};
 use talk_listener::cloud::CloudClient;
 use talk_listener::config::{Config, Latency};
+use talk_listener::course::{self, Course};
 use talk_listener::finalize;
 use talk_listener::llm::{JsonModel, LlamaClient};
 use talk_listener::pipeline::{self, Analyzer, LiveOptions, LiveState, ProcessOptions};
@@ -60,9 +61,13 @@ enum Cmd {
         /// Session database path (default: <sessions_dir>/<id>.sqlite).
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Priming file from `tl prime` (speaker names, language).
+        /// Priming file from `tl prime`, or a course slug (the preset file name
+        /// shown by `tl courses`).
         #[arg(long)]
         prime: Option<PathBuf>,
+        /// Course slug: this lesson joins the course and reuses its shared preset.
+        #[arg(long)]
+        course: Option<String>,
         /// Language: en, it, de, … or auto (default from config).
         #[arg(long)]
         lang: Option<String>,
@@ -74,8 +79,14 @@ enum Cmd {
     Live {
         #[arg(long)]
         title: Option<String>,
+        /// Priming file from `tl prime`, or a course slug (the preset file name
+        /// shown by `tl courses`): seeds speaker names, language, recording rules
+        /// shown before capture, and topic vocabulary for ASR correction.
         #[arg(long)]
         prime: Option<PathBuf>,
+        /// Course slug: this lesson joins the course and reuses its shared preset.
+        #[arg(long)]
+        course: Option<String>,
         #[arg(long)]
         lang: Option<String>,
         /// Keep the captured audio as a WAV next to the session (off by default).
@@ -100,9 +111,25 @@ enum Cmd {
     },
     /// Web UI only: prepare sessions, start live capture from the browser, browse results.
     Serve,
-    /// List the sessions in <sessions_dir>: ids, when, how long — and which ones
-    /// `tl live --resume` can continue.
+    /// List the sessions in <sessions_dir>, grouped by course: which lessons belong
+    /// to which topic, and which ones `tl live --resume` can continue.
     Sessions,
+    /// List the courses in <courses_dir>: the shared presets and their lessons.
+    Courses,
+    /// Edit one course's weekly schedule and active flag.
+    Course {
+        /// Course slug.
+        slug: String,
+        /// Weekly time slots, e.g. "Mon 14:00-16:00, Wed 14:00-16:00" (empty clears).
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Mark the course active (auto-assigned and shown in the calendar).
+        #[arg(long)]
+        activate: bool,
+        /// Mark the course inactive (not auto-assigned, hidden from the calendar).
+        #[arg(long)]
+        deactivate: bool,
+    },
     /// Run LLM extraction on windows that are pending or failed, then rewrite the report.
     Extract { db: PathBuf },
     /// Finalize a session: paste your manual notes and reconcile them with the
@@ -149,6 +176,10 @@ enum Cmd {
         /// Topic tag the vocabulary tally is kept under (default: the title's slug).
         #[arg(long)]
         tag: Option<String>,
+        /// Open or extend this course's shared preset (vocabulary, speakers, language)
+        /// with this preparation; the course's lessons reuse it.
+        #[arg(long)]
+        course: Option<String>,
         /// Read the pages with Claude instead of the local LLM (public page text only).
         #[arg(long)]
         cloud: bool,
@@ -364,10 +395,14 @@ fn main() -> Result<()> {
             max_secs,
             db,
             prime,
+            course,
             lang,
             no_cloud,
         } => {
-            let prime = prime.as_deref().map(Prime::load).transpose()?;
+            let prime = resolve_prime(&cfg, prime.as_deref())?;
+            // A prime that belongs to a course (`tl prime --course`, or `--prime
+            // <slug>`) makes the lesson join that course unless --course says otherwise.
+            let course = course.or_else(|| prime.as_ref().and_then(|p| p.course.clone()));
             let out = pipeline::process_file(
                 &cfg,
                 &ProcessOptions {
@@ -377,6 +412,7 @@ fn main() -> Result<()> {
                     max_secs,
                     db,
                     prime,
+                    course,
                     language: lang,
                     no_cloud,
                 },
@@ -386,6 +422,7 @@ fn main() -> Result<()> {
         Cmd::Live {
             title,
             prime,
+            course,
             lang,
             keep_audio,
             no_cloud,
@@ -395,7 +432,27 @@ fn main() -> Result<()> {
             db,
             resume,
         } => {
-            let prime = prime.as_deref().map(Prime::load).transpose()?;
+            let prime = resolve_prime(&cfg, prime.as_deref())?;
+            // A prime that belongs to a course (`tl prime --course`, or `--prime
+            // <slug>`) makes the lesson join that course unless --course says otherwise.
+            let mut course = course.or_else(|| prime.as_ref().and_then(|p| p.course.clone()));
+            let mut prime = prime;
+            // No course or prime given: auto-assign the course scheduled now (or
+            // starting within AUTO_ASSIGN_SOON_MINUTES), so a regular weekly
+            // lesson needs no flags at all.
+            if course.is_none() && prime.is_none()
+                && let Some((c, in_progress, slot)) =
+                    course::course_for_now(&cfg, &chrono::Local::now())
+            {
+                println!(
+                    "course    {} (auto-assigned: {} {})",
+                    c.slug,
+                    if in_progress { "in progress" } else { "starting soon" },
+                    slot
+                );
+                course = Some(c.slug.clone());
+                prime = Some(c.prime_for_lesson(title.clone(), &[]));
+            }
             if let Some(p) = &prime {
                 println!("{}\n", p.rules_text());
                 if p.rules.recording != "allowed" && !yes && !confirm("Start listening?")? {
@@ -431,8 +488,10 @@ fn main() -> Result<()> {
             })?;
             let opts = LiveOptions {
                 title,
+                notes: None,
                 db,
                 prime,
+                course,
                 language: lang,
                 no_llm,
                 no_cloud,
@@ -495,47 +554,133 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Sessions => {
-            let sessions = scan_sessions(&cfg)?;
-            if sessions.is_empty() {
+            let groups = search::list_courses(&cfg);
+            if groups.iter().all(|g| g.lessons.is_empty()) {
                 println!("no sessions in {}", cfg.storage.sessions_dir.display());
                 return Ok(());
             }
-            let last = sessions
+            let last = groups
                 .iter()
-                .find(|s| s.mode == "mic")
+                .flat_map(|g| g.lessons.iter())
+                .find(|s| s.source_mode == "mic")
                 .map(|s| s.id.clone());
-            for s in &sessions {
-                let started = s.started_at.get(..16).map_or_else(
-                    || s.started_at.clone(),
-                    |x| x.replace('T', " "),
-                );
-                let duration = s
-                    .duration
-                    .map(fmt_ts)
-                    .unwrap_or_else(|| "—".into());
-                println!(
-                    "{:<40}  {}  {:>8}  {:>4} segs  {:<4}  {}",
-                    s.id,
-                    started,
-                    duration,
-                    s.segments,
-                    s.mode,
-                    if last.as_deref() == Some(s.id.as_str()) {
-                        "← tl live --resume"
-                    } else {
-                        ""
-                    }
-                );
+            for g in &groups {
+                match &g.course {
+                    Some(c) => println!(
+                        "\n{}  ·  course {}  ({} lessons, {} preset words)",
+                        c.title, c.slug, g.lessons.len(), c.vocabulary
+                    ),
+                    None => println!("\nnot in a course"),
+                }
+                for s in &g.lessons {
+                    let started = s.started_at.get(..16).map_or_else(
+                        || s.started_at.clone(),
+                        |x| x.replace('T', " "),
+                    );
+                    let duration = s
+                        .duration_secs
+                        .map(fmt_ts)
+                        .unwrap_or_else(|| "—".into());
+                    println!(
+                        "  {:<40}  {}  {:>8}  {:>4} segs  {:>2} runs  {:<4}  {}",
+                        s.id,
+                        started,
+                        duration,
+                        s.segments,
+                        s.recordings,
+                        s.source_mode,
+                        if last.as_deref() == Some(s.id.as_str()) {
+                            "← tl live --resume"
+                        } else {
+                            ""
+                        }
+                    );
+                }
             }
             println!(
                 "\nresume    tl live --resume <id>   (no id: the live session marked above)"
             );
         }
+        Cmd::Courses => {
+            let files = Course::list(&cfg);
+            if files.is_empty() {
+                println!(
+                    "no courses in {} (open one with `tl prime --course <slug>`)",
+                    cfg.storage.courses_dir.display()
+                );
+                return Ok(());
+            }
+            let groups = search::list_courses(&cfg);
+            for c in &files {
+                let lessons = groups
+                    .iter()
+                    .find(|g| g.course.as_ref().is_some_and(|x| x.slug == c.slug))
+                    .map_or(0, |g| g.lessons.len());
+                let primed = c.vocabulary.iter().filter(|w| w.source == "primed").count();
+                let online = c.vocabulary.len() - primed;
+                println!(
+                    "{}  ·  {}{}",
+                    c.slug,
+                    c.title,
+                    if c.active { "" } else { "   (inactive)" }
+                );
+                println!(
+                    "  {} lessons   {} preset words ({primed} primed, {online} confirmed online)   {} speakers   languages: {}",
+                    lessons,
+                    c.vocabulary.len(),
+                    c.speakers.len(),
+                    if c.languages.is_empty() {
+                        "—".into()
+                    } else {
+                        c.languages.join(", ")
+                    }
+                );
+                println!("  schedule  {}", c.schedule_text());
+                println!("  preset    {}", Course::path(&cfg, &c.slug).display());
+            }
+            println!("\nlessons   tl sessions   (grouped by course)");
+            println!("edit      tl course <slug> --schedule \"Mon 14:00-16:00, Wed 14:00-16:00\"  --activate/--deactivate");
+        }
+        Cmd::Course {
+            slug,
+            schedule,
+            activate,
+            deactivate,
+        } => {
+            if activate && deactivate {
+                bail!("--activate and --deactivate are mutually exclusive");
+            }
+            let mut c = Course::load(&cfg, &slug)?
+                .with_context(|| format!("no course {slug:?} in {}", cfg.storage.courses_dir.display()))?;
+            if let Some(text) = &schedule {
+                c.set_schedule(&cfg, text)?;
+                println!("schedule  {}", c.schedule_text());
+            }
+            if activate {
+                c.set_active(&cfg, true)?;
+                println!("active    yes");
+            }
+            if deactivate {
+                c.set_active(&cfg, false)?;
+                println!("active    no (not auto-assigned, hidden from the calendar)");
+            }
+            if schedule.is_none() && !activate && !deactivate {
+                println!("{}  ·  {}  {}", c.slug, c.title, if c.active { "active" } else { "inactive" });
+                println!("  schedule  {}", c.schedule_text());
+            }
+        }
         Cmd::Extract { db } => {
             talk_listener::model_servers::ensure_for_work()?;
             let mut store = Store::open(&db)?;
-            let prime: Option<Prime> = serde_json::from_value(store.session()?.event_meta).ok();
-            let analyzer = Analyzer::new(&cfg, true, true, prime)?;
+            let meta = store.session()?;
+            let prime: Option<Prime> = serde_json::from_value(meta.event_meta).ok();
+            // Digests write confident mistranscription corrections back into the
+            // lesson's course preset.
+            let course = meta
+                .course
+                .as_deref()
+                .and_then(|slug| Course::load(&cfg, slug).ok().flatten());
+            let analyzer = Analyzer::new(&cfg, true, true, prime, course)?;
             let Some(llm) = &analyzer.llm else {
                 bail!("llama-server not reachable at {}", cfg.llm.url);
             };
@@ -572,7 +717,15 @@ fn main() -> Result<()> {
                 }
             };
             let f = finalize::finalize(&cfg, &db, notes.as_deref(), !no_cloud)?;
-            println!("\n{}\n", f["summary"].as_str().unwrap_or(""));
+            // The cloud pass writes the organized talk (too long for the terminal);
+            // show a short preview. The local fallback writes a summary.
+            if let Some(o) = f["organized"].as_str() {
+                let preview: String = o.chars().take(300).collect();
+                let ellipsis = if o.len() > 300 { "…" } else { "" };
+                println!("\n{preview}{ellipsis}\n");
+            } else {
+                println!("\n{}\n", f["summary"].as_str().unwrap_or(""));
+            }
             if let Some(w) = f["warning"].as_str() {
                 println!("warning: {w}");
             }
@@ -596,7 +749,7 @@ fn main() -> Result<()> {
         Cmd::Relevance { db } => {
             talk_listener::model_servers::ensure_for_work()?;
             let store = Store::open(&db)?;
-            let analyzer = Analyzer::new(&cfg, true, false, None)?;
+            let analyzer = Analyzer::new(&cfg, true, false, None, None)?;
             let (scored, hits) = pipeline::rescore(&store, &analyzer)?;
             println!(
                 "{scored} items scored by the LLM, {hits} hits (for me ≥ {})",
@@ -611,6 +764,7 @@ fn main() -> Result<()> {
             speakers,
             languages,
             tag,
+            course,
             cloud,
             hooks,
             out,
@@ -622,6 +776,7 @@ fn main() -> Result<()> {
                 speakers,
                 languages,
                 tag,
+                course: course.clone(),
                 cloud_hooks: hooks,
             };
             let use_cloud = cloud || cfg.priming.use_cloud;
@@ -654,6 +809,18 @@ fn main() -> Result<()> {
                 }
                 None => tracing::info!("no profile yet: skipping the speaker shortlist"),
             }
+            // Open or extend the course's shared preset; the prime file records it, so
+            // lessons started with this prime join the course.
+            if let Some(slug) = &course {
+                let c = Course::open_for_prime(&cfg, slug, &p)?;
+                p.course = Some(slug.clone());
+                println!(
+                    "\ncourse    {} ({} words in the shared preset)",
+                    c.title,
+                    c.vocabulary.len()
+                );
+                println!("preset    {}", Course::path(&cfg, slug).display());
+            }
             let path = out.unwrap_or_else(|| p.default_path(&cfg));
             p.save(&path)?;
             print_prime(&p);
@@ -662,7 +829,7 @@ fn main() -> Result<()> {
         Cmd::Profile { cmd } => profile_cmd(&cfg, cmd)?,
         Cmd::Escalate { db, item } => {
             let store = Store::open(&db)?;
-            let analyzer = Analyzer::new(&cfg, false, true, None)?;
+            let analyzer = Analyzer::new(&cfg, false, true, None, None)?;
             let esc = analyzer
                 .escalator()
                 .context("no Anthropic credentials (ANTHROPIC_API_KEY)")?;
@@ -677,7 +844,7 @@ fn main() -> Result<()> {
         }
         Cmd::Question { db, at } => {
             let store = Store::open(&db)?;
-            let analyzer = Analyzer::new(&cfg, false, true, None)?;
+            let analyzer = Analyzer::new(&cfg, false, true, None, None)?;
             let esc = analyzer
                 .escalator()
                 .context("no Anthropic credentials (ANTHROPIC_API_KEY)")?;
@@ -687,7 +854,7 @@ fn main() -> Result<()> {
         }
         Cmd::Debrief { db } => {
             let store = Store::open(&db)?;
-            let analyzer = Analyzer::new(&cfg, false, true, None)?;
+            let analyzer = Analyzer::new(&cfg, false, true, None, None)?;
             let esc = analyzer
                 .escalator()
                 .context("no Anthropic credentials (ANTHROPIC_API_KEY)")?;
@@ -837,6 +1004,19 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// `--prime` takes a priming file from `tl prime` or a course slug (the preset
+/// file name shown by `tl courses`); an existing file always wins over a slug.
+fn resolve_prime(cfg: &Config, prime: Option<&Path>) -> Result<Option<Prime>> {
+    let Some(p) = prime else { return Ok(None) };
+    let slug = p.to_str().filter(|s| course::valid_slug(s));
+    if !p.exists() && let Some(slug) = slug {
+        let course = Course::load(cfg, slug)?
+            .with_context(|| format!("--prime {slug:?}: no such file, and no course with that slug"))?;
+        return Ok(Some(course.prime_for_lesson(None, &[])));
+    }
+    Prime::load(p).map(Some)
+}
+
 /// `--resume` takes a session id (the database file stem, printed at Ctrl-C) or a
 /// database path.
 fn resolve_session_db(cfg: &Config, id: &str) -> Result<PathBuf> {
@@ -851,54 +1031,12 @@ fn resolve_session_db(cfg: &Config, id: &str) -> Result<PathBuf> {
     bail!("no session database for {id:?} (also tried {})", by_id.display());
 }
 
-struct SessionSummary {
-    id: String,
-    path: PathBuf,
-    started_at: String,
-    duration: Option<f64>,
-    mode: String,
-    segments: usize,
-}
-
-/// Every session in <sessions_dir>, newest first.
-fn scan_sessions(cfg: &Config) -> Result<Vec<SessionSummary>> {
-    let mut out = Vec::new();
-    let entries = std::fs::read_dir(&cfg.storage.sessions_dir)
-        .with_context(|| format!("reading {}", cfg.storage.sessions_dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sqlite") {
-            continue;
-        }
-        let Ok(store) = Store::open(&path) else {
-            continue; // not a session database (e.g. the profile corpus)
-        };
-        let Ok(meta) = store.session() else {
-            continue;
-        };
-        let (segments, _, _) = store.counts().unwrap_or((0, 0, 0));
-        out.push(SessionSummary {
-            id: path
-                .file_stem()
-                .map_or_else(|| meta.id.clone(), |s| s.to_string_lossy().into_owned()),
-            path,
-            started_at: meta.started_at,
-            duration: meta.duration_secs,
-            mode: meta.source_mode,
-            segments,
-        });
-    }
-    // RFC 3339 sorts lexically within one timezone offset; ids break ties.
-    out.sort_by(|a, b| (b.started_at.as_str(), b.id.as_str()).cmp(&(a.started_at.as_str(), a.id.as_str())));
-    Ok(out)
-}
-
-/// The most recent live (mic) session — what a bare `tl live --resume` continues.
+/// The most recent live (mic) lesson — what a bare `tl live --resume` continues.
 fn latest_session_db(cfg: &Config) -> Result<PathBuf> {
-    scan_sessions(cfg)?
+    search::list_sessions(cfg)
         .into_iter()
-        .find(|s| s.mode == "mic")
-        .map(|s| s.path)
+        .find(|s| s.source_mode == "mic")
+        .map(|s| PathBuf::from(s.path))
         .with_context(|| {
             format!(
                 "no live session to resume in {}",
@@ -961,6 +1099,9 @@ fn print_prime(p: &Prime) {
     }
     if !p.languages.is_empty() {
         println!("language  {}", p.languages.join(", "));
+    }
+    if let Some(c) = &p.course {
+        println!("course    {c} (the preset is shared with the course's other lessons)");
     }
     println!("\n{}", p.rules_text());
     if !p.speakers.is_empty() {

@@ -91,7 +91,9 @@ Input: event URL / agenda, session title, optionally a speaker list.
 - Pre-compute matches between speaker topics and my profile → **"talk to these people about X"** shortlist before the talk even starts.
 - Seed the speaker map with expected names (used later to label diarizer slots).
 
-Output: `session.json` with metadata, expected speakers, pre-computed hooks.
+Output: `session.json` with metadata, expected speakers, pre-computed hooks. With
+`--course <slug>` the priming also opens or extends the course's shared preset, so the
+next lesson on the same topic starts with `--course` alone — no pages to re-fetch.
 
 ### 2. "Me" profile (offline, refreshed occasionally)
 
@@ -126,12 +128,47 @@ Output: `session.json` with metadata, expected speakers, pre-computed hooks.
 - The small LLM scans for introductions ("I'm X from Y", "over to you, Z") and proposes mappings.
 - The UI lets me fix a mapping in one tap; fixes propagate to all items.
 
-### 7. Storage and search
+### 7. Storage and search: the data model
 
-SQLite, single file per session plus a global index.
+Three levels, top down:
 
 ```
-session(id, title, source_mode, started_at, language, event_meta_json)
+course     a high-level topic; holds everything per-course, not per-session: the
+           event/code-of-conduct pages it was prepared from, the recording rules,
+           the vocabulary, the expected speakers, the languages —
+           data/courses/<slug>.json
+  └─ lesson  one logical content unit; one SQLite file in data/sessions/; produces
+              one transcript (one running digest summary, one final report)
+        └─ recording  one continuous capture run (the live lesson, each `tl live
+                    --resume`); wall-clock start/end + the transcript range it covers
+```
+
+- **Recording** = a row in the session database's `recording` table. Resuming appends a
+  new recording to the same lesson; its audio continues the lesson's transcript timeline.
+- **Lesson** = the session database itself (the `session` row is the lesson record; its
+  `course` column says which course it belongs to). One or more recordings, one
+  transcript, one set of windows/digests/items, one report.
+- **Course** = the shared preparation, reused across lessons without re-priming the
+  same pages: the pages, recording rules, vocabulary, speakers and languages.
+  `tl prime --course <slug>` (or the web UI's "Prepare course") opens or extends it
+  from an event's pages; `tl live --course <slug>` starts a new lesson in it, adding
+  only session data (date — automatic —, optional title, notes, and the speakers
+  present, picked from the course's list plus temporary additions). The vocabulary
+  tally is kept under the course slug.
+
+The loop closes online: the digest model may return `corrections` — words the speech
+recognition clearly got wrong, with the intended spelling and a confidence. Grounded,
+confident (≥ 0.8) corrections are saved into the course preset's vocabulary, and future
+lessons in the course bias their transcription toward them (`VocabBias`).
+
+Past data is browsable with this in mind: `tl sessions` groups lessons by course, `tl
+courses` lists the presets, and the web UI's session picker is grouped the same way.
+
+Per-lesson SQLite (the `session` row plus the tables below):
+
+```
+session(id, title, source_mode, started_at, language, course, event_meta_json)
+recording(id, session_id, started_at, ended_at, t_start, t_end)
 speaker(session_id, slot, name, confidence, source)
 segment(id, session_id, slot, t_start, t_end, text, lang, confidence, overlap_flag)
 window(id, session_id, t_start, t_end, summary_line)
@@ -141,7 +178,8 @@ profile_chunk(id, text, embedding)
 ```
 
 - FTS5 over `segment.text` and `item.text`; vector search via sqlite-vec.
-- Cross-session search ("who talked about speculative decoding this year?").
+- Cross-session search ("who talked about speculative decoding this year?"), with the
+  hit's course attached.
 
 ### 8. Local LLM (schema extraction)
 

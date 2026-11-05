@@ -1,5 +1,6 @@
--- One SQLite file per session. Timestamps are seconds from the start of the audio.
-PRAGMA user_version = 5;
+-- One SQLite file per lesson (the data model's middle level: a course groups lessons,
+-- a lesson groups recordings). Timestamps are seconds from the start of the audio.
+PRAGMA user_version = 7;
 
 CREATE TABLE IF NOT EXISTS session (
     id              TEXT PRIMARY KEY,
@@ -12,11 +13,14 @@ CREATE TABLE IF NOT EXISTS session (
     event_meta_json TEXT NOT NULL DEFAULT '{}',
     asr_model       TEXT,
     diar_model      TEXT,
-    llm_model       TEXT
+    llm_model       TEXT,
+    course          TEXT,                   -- course slug this lesson belongs to, if any
+    kept_unassigned INTEGER NOT NULL DEFAULT 0  -- explicitly moved out of a course ("keep unassigned")
 );
 
--- One row per capture run: the original live session and each `tl live --resume` of it.
--- t_start / t_end are where the run's audio lands on the session's transcript timeline.
+-- One row per recording: a continuous capture run — the original live lesson and each
+-- `tl live --resume` of it. t_start / t_end are where the run's audio lands on the
+-- lesson's transcript timeline.
 CREATE TABLE IF NOT EXISTS recording (
     id          INTEGER PRIMARY KEY,
     session_id  TEXT NOT NULL,

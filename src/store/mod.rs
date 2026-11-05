@@ -24,6 +24,13 @@ pub struct SessionMeta {
     pub asr_model: Option<String>,
     pub diar_model: Option<String>,
     pub llm_model: Option<String>,
+    /// Course slug this lesson belongs to (`course::Course` preset shared with the
+    /// course's other lessons), if any.
+    pub course: Option<String>,
+    /// The user explicitly chose "keep unassigned" for this lesson (it was moved out of
+    /// a course). A lesson that was simply never assigned a course is `false` — those
+    /// stay in the top list of the Courses page.
+    pub kept_unassigned: bool,
     /// Priming data (`prime::Prime` as JSON) or `{}`.
     pub event_meta: serde_json::Value,
 }
@@ -191,14 +198,16 @@ impl Store {
     fn init(conn: Connection, meta: &SessionMeta) -> Result<Self> {
         configure(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         let existing: i64 = conn.query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))?;
         if existing > 0 {
             bail!("database already contains a session");
         }
         conn.execute(
             "INSERT INTO session (id, title, source_mode, source_path, started_at, duration_secs,
-                                  language, asr_model, diar_model, llm_model, event_meta_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                  language, asr_model, diar_model, llm_model, course, kept_unassigned,
+                                  event_meta_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 meta.id,
                 meta.title,
@@ -210,6 +219,8 @@ impl Store {
                 meta.asr_model,
                 meta.diar_model,
                 meta.llm_model,
+                meta.course,
+                meta.kept_unassigned as i64,
                 meta_json(&meta.event_meta)
             ],
         )?;
@@ -227,6 +238,7 @@ impl Store {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         configure(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         let session_id: String = conn
             .query_row("SELECT id FROM session LIMIT 1", [], |r| r.get(0))
             .optional()?
@@ -241,7 +253,8 @@ impl Store {
     pub fn session(&self) -> Result<SessionMeta> {
         Ok(self.conn.query_row(
             "SELECT id, title, source_mode, source_path, started_at, duration_secs, language,
-                    asr_model, diar_model, llm_model, event_meta_json FROM session WHERE id = ?1",
+                    asr_model, diar_model, llm_model, course, kept_unassigned, event_meta_json
+             FROM session WHERE id = ?1",
             [&self.session_id],
             |r| {
                 Ok(SessionMeta {
@@ -255,7 +268,9 @@ impl Store {
                     asr_model: r.get(7)?,
                     diar_model: r.get(8)?,
                     llm_model: r.get(9)?,
-                    event_meta: serde_json::from_str(&r.get::<_, String>(10)?)
+                    course: r.get(10)?,
+                    kept_unassigned: r.get::<_, i64>(11)? != 0,
+                    event_meta: serde_json::from_str(&r.get::<_, String>(12)?)
                         .unwrap_or(serde_json::Value::Null),
                 })
             },
@@ -319,6 +334,52 @@ impl Store {
         self.conn.execute(
             "UPDATE session SET event_meta_json = ?1 WHERE id = ?2",
             params![meta_json(meta), self.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rename the session. The id is the file name and stays; the title is the
+    /// display name shown in the pickers, lists and reports.
+    pub fn set_title(&self, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET title = ?1 WHERE id = ?2",
+            params![title, self.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Assign the session to a course (`Some(slug)`), or remove it from its course
+    /// (`None`) — e.g. lessons recorded before their course existed. The stored
+    /// priming records the course too, so reports and resumes stay consistent.
+    pub fn set_course(&self, course: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET course = ?1 WHERE id = ?2",
+            params![course, self.session_id],
+        )?;
+        let mut event = self.session()?.event_meta;
+        if course.is_some() && !event.is_object() {
+            event = serde_json::json!({});
+        }
+        if let Some(obj) = event.as_object_mut() {
+            match course {
+                Some(slug) => {
+                    obj.insert("course".into(), serde_json::Value::String(slug.into()));
+                }
+                None => {
+                    obj.remove("course");
+                }
+            }
+            self.set_event_meta(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Mark the lesson as explicitly kept unassigned (or clear the mark when it joins
+    /// a course). Only marked lessons go to the bottom list on the Courses page.
+    pub fn set_kept_unassigned(&self, kept: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE session SET kept_unassigned = ?1 WHERE id = ?2",
+            params![kept as i64, self.session_id],
         )?;
         Ok(())
     }
@@ -1009,6 +1070,22 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Columns added after a database file was created: schema.sql only creates tables, so
+/// older files get the new columns here, once, on open.
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(session)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "course") {
+        conn.execute_batch("ALTER TABLE session ADD COLUMN course TEXT")?;
+    }
+    if !cols.iter().any(|c| c == "kept_unassigned") {
+        conn.execute_batch("ALTER TABLE session ADD COLUMN kept_unassigned INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
 fn segment_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
         id: r.get(0)?,
@@ -1244,5 +1321,70 @@ pub(crate) mod tests {
         assert_eq!(s.session().unwrap().title, "Test session");
         assert_eq!(s.segments().unwrap()[0].text, "hello");
         assert!(Store::create(&path, &meta()).is_err());
+    }
+
+    #[test]
+    fn session_records_its_course() {
+        let mut m = meta();
+        m.course = Some("rust-async".into());
+        let s = Store::create_in_memory(&m).unwrap();
+        assert_eq!(s.session().unwrap().course.as_deref(), Some("rust-async"));
+        let s = Store::create_in_memory(&meta()).unwrap();
+        assert_eq!(s.session().unwrap().course, None);
+    }
+
+    #[test]
+    fn session_can_be_renamed() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        s.set_title("Renamed lesson").unwrap();
+        assert_eq!(s.session().unwrap().title, "Renamed lesson");
+        assert_eq!(s.session_id(), "test", "the id (file name) stays");
+    }
+
+    #[test]
+    fn session_course_can_be_assigned_and_cleared_later() {
+        let mut m = meta();
+        m.event_meta = serde_json::json!({"title": "Ad-hoc lesson"});
+        let s = Store::create_in_memory(&m).unwrap();
+        s.set_course(Some("rust-async")).unwrap();
+        let meta = s.session().unwrap();
+        assert_eq!(meta.course.as_deref(), Some("rust-async"));
+        assert_eq!(meta.event_meta["course"].as_str(), Some("rust-async"));
+        assert_eq!(meta.event_meta["title"].as_str(), Some("Ad-hoc lesson"));
+        s.set_course(None).unwrap();
+        let meta = s.session().unwrap();
+        assert_eq!(meta.course, None);
+        assert!(meta.event_meta.get("course").is_none());
+        assert_eq!(meta.event_meta["title"].as_str(), Some("Ad-hoc lesson"));
+    }
+
+    #[test]
+    fn opening_an_older_database_adds_the_course_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite");
+        {
+            let s = Store::create(&path, &meta()).unwrap();
+            // Simulate a file from before the course column existed.
+            s.conn.execute_batch("ALTER TABLE session DROP COLUMN course").unwrap();
+            s.conn.execute_batch("ALTER TABLE session DROP COLUMN kept_unassigned").unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let m = s.session().unwrap();
+        assert_eq!(m.course, None);
+        assert!(!m.kept_unassigned, "the migrated column defaults to false");
+    }
+
+    #[test]
+    fn kept_unassigned_marks_only_explicitly_moved_lessons() {
+        let s = Store::create_in_memory(&meta()).unwrap();
+        assert!(!s.session().unwrap().kept_unassigned, "a fresh lesson was never assigned, not kept");
+        s.set_kept_unassigned(true).unwrap();
+        assert!(s.session().unwrap().kept_unassigned);
+        // Joining a course clears the mark again.
+        s.set_course(Some("rust-async")).unwrap();
+        s.set_kept_unassigned(false).unwrap();
+        let m = s.session().unwrap();
+        assert_eq!(m.course.as_deref(), Some("rust-async"));
+        assert!(!m.kept_unassigned);
     }
 }

@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "talk-listener"
-version = "0.8.0"
+version = "0.17.3"
 dependencies = [
  "anyhow",
  "chrono",

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::config::Config;
+use crate::course::{self, Course};
 use crate::pipeline::{self, Analyzer, LiveOptions, LiveState};
 use crate::prime::{self, Prime, PrimeRequest};
 use crate::profile::{Corpus, Profile};
@@ -44,7 +45,7 @@ impl App {
     fn analyzer(&self) -> Result<Arc<Analyzer>> {
         let mut a = self.analyzer.lock().unwrap();
         if a.is_none() {
-            *a = Some(Arc::new(Analyzer::new(&self.cfg, true, true, None)?));
+            *a = Some(Arc::new(Analyzer::new(&self.cfg, true, true, None, None)?));
         }
         Ok(a.as_ref().unwrap().clone())
     }
@@ -244,6 +245,7 @@ fn route(
             }))
         }
         (Method::Get, "/api/sessions") => Ok(json!(search::list_sessions(&app.cfg))),
+        (Method::Get, "/api/courses") => Ok(json!(search::list_courses(&app.cfg))),
         (Method::Get, "/api/session") => {
             session_json(app, qid()?, q.get("seg").and_then(|x| x.parse().ok()))
         }
@@ -393,10 +395,16 @@ fn route(
                     "message": "nothing new since the last digest; waiting for the next stretch of speech"
                 }));
             }
-            let prime: Option<Prime> =
-                serde_json::from_value(store.session()?.event_meta).ok();
+            let meta = store.session()?;
+            let prime: Option<Prime> = serde_json::from_value(meta.event_meta).ok();
+            // Digests write confident mistranscription corrections back into the
+            // lesson's course preset.
+            let course = meta
+                .course
+                .as_deref()
+                .and_then(|slug| crate::course::Course::load(&app.cfg, slug).ok().flatten());
             crate::model_servers::ensure_for_work()?;
-            let analyzer = Analyzer::new(&app.cfg, true, true, prime)?;
+            let analyzer = Analyzer::new(&app.cfg, true, true, prime, course)?;
             if analyzer.llm.is_none() {
                 bail!("llama-server not reachable at {}", app.cfg.llm.url);
             }
@@ -420,25 +428,32 @@ fn route(
                 }
             }))
         }
-        (Method::Get, "/api/primes") => {
-            let mut out = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(&app.cfg.priming.dir) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.extension().is_some_and(|x| x == "json")
-                        && let Ok(pr) = Prime::load(&p)
-                    {
-                        out.push(json!({"file": p.file_name().unwrap().to_string_lossy(), "title": pr.title, "fetched_at": pr.fetched_at}));
-                    }
-                }
-            }
-            Ok(json!(out))
+        // Every prepared course (even before its first lesson), for the pickers.
+        (Method::Get, "/api/course-list") => Ok(json!(search::course_overview(&app.cfg))),
+        // One course's full preset: pages, recording rules, vocabulary, speakers.
+        (Method::Get, "/api/course") => {
+            let slug = q.get("slug").context("missing slug")?;
+            let c = Course::load(&app.cfg, slug)?
+                .with_context(|| format!("no course {slug:?} in {}", app.cfg.storage.courses_dir.display()))?;
+            Ok(serde_json::to_value(c)?)
         }
-        (Method::Get, "/api/prime") => Ok(serde_json::to_value(load_prime(
-            app,
-            q.get("file").context("missing file")?,
-        )?)?),
-        (Method::Post, "/api/prime") => {
+        // The course scheduled at this moment (in a slot or starting within
+        // AUTO_ASSIGN_SOON_MINUTES), for auto-assigning a new live session. The UI
+        // pre-selects it and lets the user confirm or change it.
+        (Method::Get, "/api/course/now") => {
+            let found = course::course_for_now(&app.cfg, &chrono::Local::now());
+            match found {
+                Some((c, in_progress, slot)) => Ok(json!({
+                    "course": c, "in_progress": in_progress, "slot": slot,
+                })),
+                None => Ok(json!({"course": null, "in_progress": false, "slot": ""})),
+            }
+        }
+        // "Prepare course": fetch the event pages now and open or extend the course's
+        // preset with what they say — URLs, recording rules, vocabulary, speakers.
+        // These are per-course; sessions never re-enter them.
+        (Method::Post, "/api/course/prepare") => {
+            let slug = s(body, "slug")?.trim().to_string();
             let req = PrimeRequest {
                 title: body["title"]
                     .as_str()
@@ -446,12 +461,12 @@ fn route(
                     .filter(|s| !s.trim().is_empty()),
                 urls: strings(&body["urls"]),
                 rules_urls: strings(&body["rules_urls"]),
+                // Speakers named here are added to the course permanently.
                 speakers: strings(&body["speakers"]),
                 languages: strings(&body["languages"]),
-                tag: body["tag"]
-                    .as_str()
-                    .map(str::to_string)
-                    .filter(|s| !s.trim().is_empty()),
+                // The vocabulary tally is kept under the course slug.
+                tag: Some(slug.clone()),
+                course: Some(slug.clone()),
                 cloud_hooks: body["cloud_hooks"].as_bool().unwrap_or(false),
             };
             let use_cloud = body["cloud"].as_bool().unwrap_or(app.cfg.priming.use_cloud);
@@ -478,31 +493,199 @@ fn route(
                     tracing::warn!("shortlist: {e:#}");
                 }
             }
-            let path = p.default_path(&app.cfg);
-            p.save(&path)?;
-            Ok(json!({"file": path.file_name().unwrap().to_string_lossy(), "prime": p}))
+            let c = Course::open_for_prime(&app.cfg, &slug, &p)?;
+            tracing::info!(
+                "course {}: {} words in the shared preset, {} pages",
+                c.slug,
+                c.vocabulary.len(),
+                c.urls.len()
+            );
+            Ok(json!({"course": c}))
         }
+        // Open a new, empty course preset (no pages read yet) so sessions can be
+        // assigned to it right away; "Prepare course" in the Before tab extends it
+        // later without overwriting the title.
+        (Method::Post, "/api/course/create") => {
+            let slug = s(body, "slug")?.trim().to_string();
+            let title = body["title"].as_str().unwrap_or("").trim().to_string();
+            let c = Course::create(&app.cfg, &slug, &title)?;
+            tracing::info!("course {}: opened empty (title {title:?})", c.slug);
+            Ok(json!({"course": c}))
+        }
+        // Assign sessions to a course — e.g. lessons recorded before their course
+        // existed — or remove them from it (`course: null`). One batch, one call.
+        (Method::Post, "/api/sessions/course") => {
+            let ids: Vec<String> = match &body["ids"] {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                _ => bail!("missing ids (array of session ids)"),
+            };
+            if ids.is_empty() {
+                bail!("no sessions given");
+            }
+            let course = match body
+                .get("course")
+                .context("missing course (a slug, or null to remove the course)")?
+            {
+                Value::Null => None,
+                Value::String(s) if s.trim().is_empty() => None,
+                Value::String(s) => Some(s.trim().to_string()),
+                _ => bail!("course must be a slug or null"),
+            };
+            if let Some(slug) = &course
+                && Course::load(&app.cfg, slug)?.is_none()
+            {
+                bail!(
+                    "no course {slug:?} in {} (create it first)",
+                    app.cfg.storage.courses_dir.display()
+                );
+            }
+            let mut assigned = 0;
+            for id in &ids {
+                let store = app.store(id)?;
+                store.set_course(course.as_deref())?;
+                // `course: null` means the user chose "keep unassigned": those lessons go
+                // to the bottom list of the Courses page; joining a course clears the mark.
+                store.set_kept_unassigned(course.is_none())?;
+                assigned += 1;
+            }
+            tracing::info!(
+                "course {:?}: {assigned} session(s) assigned",
+                course.as_deref().unwrap_or("<none>")
+            );
+            Ok(json!({"ok": true, "assigned": assigned, "course": course}))
+        }
+        // Rename a session (its title) from the Courses tab.
+        (Method::Post, "/api/session/title") => {
+            let id = s(body, "id")?;
+            let title = s(body, "title")?.trim();
+            if title.is_empty() {
+                bail!("empty title");
+            }
+            app.store(id)?.set_title(title)?;
+            Ok(json!({"ok": true, "id": id, "title": title}))
+        }
+        // Rename a course (title and/or slug). A slug change moves the preset file and
+        // re-points the lessons that belonged to the old slug.
+        (Method::Post, "/api/course/rename") => {
+            let slug = s(body, "slug")?.trim().to_string();
+            let mut c = Course::load(&app.cfg, &slug)?.with_context(|| {
+                format!(
+                    "no course {slug:?} in {}",
+                    app.cfg.storage.courses_dir.display()
+                )
+            })?;
+            let title = body["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            let new_slug = body["new_slug"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+            c.rename(&app.cfg, new_slug.as_deref(), title.as_deref())?;
+            if c.slug != slug {
+                for sess in search::list_sessions(&app.cfg) {
+                    if sess.course.as_deref() == Some(slug.as_str()) {
+                        app.store(&sess.id)?.set_course(Some(&c.slug))?;
+                    }
+                }
+                tracing::info!("course renamed: {slug} -> {}", c.slug);
+            }
+            Ok(json!({"course": c}))
+        }
+        // Set a course's weekly schedule, e.g. "Mon 14:00-16:00, Wed 14:00-16:00"
+        // (empty clears it). Slots drive auto-assignment and the calendar.
+        (Method::Post, "/api/course/schedule") => {
+            let slug = s(body, "slug")?.trim().to_string();
+            let mut c = Course::load(&app.cfg, &slug)?.with_context(|| {
+                format!("no course {slug:?} in {}", app.cfg.storage.courses_dir.display())
+            })?;
+            let text = body["schedule"].as_str().unwrap_or("");
+            c.set_schedule(&app.cfg, text)?;
+            tracing::info!("course {slug}: schedule set to {}", c.schedule_text());
+            Ok(json!({"course": c}))
+        }
+        // Activate / deactivate a course: inactive ones are not auto-assigned and
+        // are hidden from the calendar.
+        (Method::Post, "/api/course/active") => {
+            let slug = s(body, "slug")?.trim().to_string();
+            let active = body["active"].as_bool().context("missing active (bool)")?;
+            let mut c = Course::load(&app.cfg, &slug)?.with_context(|| {
+                format!("no course {slug:?} in {}", app.cfg.storage.courses_dir.display())
+            })?;
+            c.set_active(&app.cfg, active)?;
+            tracing::info!("course {slug}: active = {active}");
+            Ok(json!({"course": c}))
+        }
+        // Start a lesson. The course supplies everything per-course (pages, recording
+        // rules, vocabulary, speaker list); the session adds only its date
+        // (automatic), an optional title, notes, and the speakers present today —
+        // a selection from the course's list plus optional temporary additions.
         (Method::Post, "/api/live/start") => {
             if app.live.running.load(std::sync::atomic::Ordering::Relaxed) {
                 bail!("a live session is already running");
             }
-            let prime = match body["prime"].as_str().filter(|s| !s.is_empty()) {
-                Some(f) => Some(load_prime(app, f)?),
+            let course_slug = body["course"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            // No course chosen: auto-assign the one scheduled at this moment, if
+            // any. The response says so (`course_auto`), so the UI can flag it as
+            // auto-assigned rather than user-confirmed.
+            let auto = course_slug.is_none()
+                .then(|| course::course_for_now(&app.cfg, &chrono::Local::now()))
+                .flatten();
+            let course_slug = course_slug.or_else(|| auto.as_ref().map(|(c, _, _)| c.slug.clone()));
+            let course = match &course_slug {
+                Some(slug) => Some(
+                    Course::load(&app.cfg, slug)?.with_context(|| {
+                        format!(
+                            "no course {slug:?} in {} (prepare one in the Before tab)",
+                            app.cfg.storage.courses_dir.display()
+                        )
+                    })?,
+                ),
                 None => None,
             };
-            if prime
+            // The recording rules are per-course now; the ack covers this session.
+            if course
                 .as_ref()
-                .is_some_and(|p| p.rules.recording != "allowed")
+                .is_some_and(|c| c.rules.recording != "allowed")
                 && !body["rules_ack"].as_bool().unwrap_or(false)
             {
                 bail!("confirm that you have read the recording rules first");
             }
+            let title = body["title"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
+            // Speakers expected in this session: the given selection (course names plus
+            // "Name, Affiliation" additions for this session only); absent means all
+            // the course's speakers.
+            let speakers = match body.get("speakers") {
+                Some(v) => strings(v),
+                None => course
+                    .as_ref()
+                    .map(|c| c.speakers.iter().map(|s| s.name.clone()).collect())
+                    .unwrap_or_default(),
+            };
+            let prime = course
+                .as_ref()
+                .map(|c| c.prime_for_lesson(title.clone(), &speakers));
             let opts = LiveOptions {
-                title: body["title"]
+                title,
+                notes: body["notes"]
                     .as_str()
                     .map(str::to_string)
                     .filter(|s| !s.trim().is_empty()),
                 prime,
+                course: course_slug,
                 language: body["language"]
                     .as_str()
                     .map(str::to_string)
@@ -512,7 +695,12 @@ fn route(
                 ..Default::default()
             };
             start_live(app, opts)?;
-            Ok(json!({"ok": true}))
+            Ok(json!({
+                "ok": true,
+                "course_auto": auto.as_ref().map(|(c, in_progress, slot)| json!({
+                    "slug": c.slug, "in_progress": in_progress, "slot": slot,
+                })),
+            }))
         }
         (Method::Post, "/api/live/stop") => {
             app.live.request_stop();
@@ -583,13 +771,6 @@ fn route(
     }
 }
 
-fn load_prime(app: &App, file: &str) -> Result<Prime> {
-    if file.contains('/') || file.contains("..") {
-        bail!("bad file name");
-    }
-    Prime::load(&app.cfg.priming.dir.join(file))
-}
-
 /// Start a live session in the background (used by the UI's Start button).
 pub fn start_live(app: &App, opts: LiveOptions) -> Result<()> {
     let live = app.live.clone();
@@ -657,8 +838,8 @@ fn session_json(app: &App, id: &str, after_seg: Option<i64>) -> Result<Value> {
     let (spent, _) = store.cloud_spend(None)?;
     Ok(json!({
         "meta": {"id": meta.id, "title": meta.title, "source_mode": meta.source_mode, "started_at": meta.started_at,
-                 "duration": meta.duration_secs, "language": meta.language, "event": meta.event_meta,
-                 "digest_secs": app.cfg.digest.secs},
+                 "duration": meta.duration_secs, "language": meta.language, "course": meta.course,
+                 "event": meta.event_meta, "digest_secs": app.cfg.digest.secs},
         "speakers": speakers,
         "segments": segs,
         "items": items,
@@ -763,5 +944,147 @@ mod tests {
             crate::VERSION
         )));
         assert!(page.contains(&format!("v{}", crate::VERSION)));
+    }
+
+    #[test]
+    fn sessions_can_be_assigned_to_a_new_or_existing_course() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.sessions_dir = dir.path().join("sessions");
+        cfg.storage.courses_dir = dir.path().join("courses");
+        cfg.profile.dir = dir.path().join("profile");
+        cfg.ui.bind = "127.0.0.1:0".into();
+        // One session recorded without a course (there was no time to prepare one).
+        let meta = crate::store::SessionMeta {
+            id: "l1".into(),
+            title: "Lesson 1".into(),
+            source_mode: "file".into(),
+            started_at: "2026-10-01T10:00:00Z".into(),
+            ..Default::default()
+        };
+        Store::create(&dir.path().join("sessions/l1.sqlite"), &meta).unwrap();
+        let app = App::new(&cfg, Arc::new(LiveState::default()));
+        let url = spawn(app).unwrap();
+        let http = reqwest::blocking::Client::new();
+        let post = |path: &str, body: Value| {
+            http.post(format!("{url}{path}"))
+                .header("X-TL", "1")
+                .json(&body)
+                .send()
+                .unwrap()
+        };
+        // Open a new empty course and assign the session to it.
+        let r = post("api/course/create", json!({"slug": "rust-async", "title": "Rust async"}));
+        assert_eq!(r.status().as_u16(), 200);
+        let r = post("api/sessions/course", json!({"ids": ["l1"], "course": "rust-async"}));
+        assert_eq!(r.status().as_u16(), 200);
+        let groups = http
+            .get(format!("{url}api/courses"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(groups[0]["course"]["slug"], "rust-async");
+        assert_eq!(groups[0]["lessons"][0]["id"], "l1");
+        assert_eq!(groups[0]["lessons"][0]["kept_unassigned"], false);
+        // The session's stored priming records the course too.
+        let r = http
+            .get(format!("{url}api/session?id=l1"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(r["meta"]["course"], "rust-async");
+        // An unknown course, and a duplicate create, are rejected.
+        let r = post("api/sessions/course", json!({"ids": ["l1"], "course": "nope"}));
+        assert_eq!(r.status().as_u16(), 400);
+        let r = post("api/course/create", json!({"slug": "rust-async", "title": "again"}));
+        assert_eq!(r.status().as_u16(), 400);
+        // Clearing the course moves the session back to the ungrouped group.
+        let r = post("api/sessions/course", json!({"ids": ["l1"], "course": Value::Null}));
+        assert_eq!(r.status().as_u16(), 200);
+        let groups = http
+            .get(format!("{url}api/courses"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert!(groups[0]["course"].is_null());
+        assert_eq!(groups[0]["lessons"][0]["id"], "l1");
+        assert_eq!(
+            groups[0]["lessons"][0]["kept_unassigned"],
+            true,
+            "course: null marks the lesson as explicitly kept unassigned"
+        );
+    }
+
+    #[test]
+    fn sessions_and_courses_can_be_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.sessions_dir = dir.path().join("sessions");
+        cfg.storage.courses_dir = dir.path().join("courses");
+        cfg.profile.dir = dir.path().join("profile");
+        cfg.ui.bind = "127.0.0.1:0".into();
+        let meta = crate::store::SessionMeta {
+            id: "l1".into(),
+            title: "Lesson 1".into(),
+            source_mode: "file".into(),
+            started_at: "2026-10-01T10:00:00Z".into(),
+            ..Default::default()
+        };
+        Store::create(&dir.path().join("sessions/l1.sqlite"), &meta).unwrap();
+        let app = App::new(&cfg, Arc::new(LiveState::default()));
+        let url = spawn(app).unwrap();
+        let http = reqwest::blocking::Client::new();
+        let post = |path: &str, body: Value| {
+            http.post(format!("{url}{path}"))
+                .header("X-TL", "1")
+                .json(&body)
+                .send()
+                .unwrap()
+        };
+        post("api/course/create", json!({"slug": "rust-async", "title": "Rust async"}));
+        post("api/sessions/course", json!({"ids": ["l1"], "course": "rust-async"}));
+        // Rename the session.
+        let r = post("api/session/title", json!({"id": "l1", "title": "Intro to async"}));
+        assert_eq!(r.status().as_u16(), 200);
+        let d = http
+            .get(format!("{url}api/session?id=l1"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(d["meta"]["title"], "Intro to async");
+        let r = post("api/session/title", json!({"id": "l1", "title": "   "}));
+        assert_eq!(r.status().as_u16(), 400, "empty title rejected");
+        // Rename the course, slug included: the lesson follows the new slug.
+        let r = post(
+            "api/course/rename",
+            json!({"slug": "rust-async", "new_slug": "async-rust", "title": "Async Rust seminar"}),
+        );
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.json::<Value>().unwrap()["course"]["slug"], "async-rust");
+        let d = http
+            .get(format!("{url}api/session?id=l1"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(d["meta"]["course"], "async-rust");
+        assert_eq!(d["meta"]["event"]["course"], "async-rust", "the stored priming follows too");
+        let ov = http
+            .get(format!("{url}api/course-list"))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(ov[0]["slug"], "async-rust");
+        assert_eq!(ov[0]["title"], "Async Rust seminar");
+        assert_eq!(ov[0]["lessons"], 1);
+        // Renaming to a taken slug is rejected.
+        post("api/course/create", json!({"slug": "taken", "title": "Taken"}));
+        let r = post("api/course/rename", json!({"slug": "async-rust", "new_slug": "taken"}));
+        assert_eq!(r.status().as_u16(), 400);
     }
 }

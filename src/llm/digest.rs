@@ -62,6 +62,10 @@ surprising formulation, not just an important fact). Give only their segment ids
 why. Return [] when none qualify.
 - speaker_intros: when someone states a speaker's name (\"I'm X from Y\", \"over to you, \
 Z\"), the slot of the person named and their name. Only names said in the transcript.
+- corrections: at most 4 words the speech recognition clearly got wrong — a name, \
+product, method or dataset misspelled in a way the context makes unambiguous — with \
+the intended spelling and your confidence (0.0 to 1.0). Only when you are sure; most \
+stretches have none, so [] is the common answer.
 - importance: 0.0 to 1.0, how much a well-informed attendee would want to remember this \
 item (0.5 useful, 0.8+ key insight).
 - segs: [first_id, last_id], the segment ids that support the item. Use only ids from \
@@ -85,6 +89,22 @@ pub struct Edit {
     pub replace: String,
 }
 
+/// A word the speech recognition got wrong, with the spelling it should have been.
+/// Confident, grounded corrections are saved into the lesson's course preset, so
+/// future lessons in the course transcribe the word right.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Correction {
+    /// The word as transcribed (the misspelling).
+    #[serde(default)]
+    pub heard: String,
+    /// The intended spelling.
+    #[serde(default)]
+    pub intended: String,
+    /// 0.0–1.0.
+    #[serde(default)]
+    pub confidence: f64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct Digest {
     /// True when the model wrote a complete new summary.
@@ -105,6 +125,8 @@ pub struct Digest {
     pub quote_spans: Vec<QuoteSpan>,
     #[serde(default)]
     pub speaker_intros: Vec<SpeakerIntro>,
+    #[serde(default)]
+    pub corrections: Vec<Correction>,
 }
 
 /// The result of applying a digest to the previous summary.
@@ -159,10 +181,17 @@ pub fn schema() -> Value {
                 "required": ["slot", "name", "segs"],
                 "additionalProperties": false,
             }},
+            "corrections": {"type": "array", "maxItems": 4, "items": {
+                "type": "object",
+                "properties": {"heard": text(60), "intended": text(60),
+                               "confidence": {"type": "number"}},
+                "required": ["heard", "intended", "confidence"],
+                "additionalProperties": false,
+            }},
         },
         "required": [
             "rewrite", "summary", "appends", "edits",
-            "claims", "questions", "quote_spans", "speaker_intros"
+            "claims", "questions", "quote_spans", "speaker_intros", "corrections"
         ],
         "additionalProperties": false,
     })
@@ -216,14 +245,20 @@ pub fn plan_prefix(blocks: &[(usize, String)], incoming: usize, budget: usize) -
     (prefix.into_iter().map(|(_, b)| b.clone()).collect(), false)
 }
 
+/// How many course-vocabulary words the digest prompt lists (the preset is capped higher).
+const VOCAB_IN_PROMPT: usize = 120;
+
 /// Render the digest's user message: past transcript stretches (stable prefix), then the
-/// per-call tail with the current summary and the new transcript.
+/// per-call tail with the current summary and the new transcript. `vocabulary` is the
+/// lesson's course preset: the correct spellings of the topic's words, so the model can
+/// spot (and report) mistranscriptions of them.
 pub fn digest_prompt(
     prefix: &[String],
     prev_summary: &str,
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
     expected: &[String],
+    vocabulary: &[String],
     rewrite: bool,
 ) -> String {
     let mut out = String::new();
@@ -248,6 +283,19 @@ pub fn digest_prompt(
         out.push_str(&format!(
             "Expected speakers (from the agenda; use these spellings): {}\n",
             expected.join(", ")
+        ));
+    }
+    if !vocabulary.is_empty() {
+        let shown = vocabulary
+            .iter()
+            .take(VOCAB_IN_PROMPT)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = vocabulary.len().saturating_sub(VOCAB_IN_PROMPT);
+        out.push_str(&format!(
+            "Course vocabulary (correct spellings of the topic's words): {shown}{}\n",
+            if more > 0 { format!(" … (+{more} more)") } else { String::new() }
         ));
     }
     let first = segments.first();
@@ -321,9 +369,10 @@ pub fn run_digest(
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
     expected: &[String],
+    vocabulary: &[String],
     rewrite: bool,
 ) -> Result<(Digest, Applied, Timings)> {
-    let user = digest_prompt(prefix, prev_summary, segments, speakers, expected, rewrite);
+    let user = digest_prompt(prefix, prev_summary, segments, speakers, expected, vocabulary, rewrite);
     let schema = schema();
     let attempt = || -> Result<(Digest, Applied, Timings)> {
         let c = client.complete_json(SYSTEM_PROMPT, &user, &schema)?;
@@ -454,6 +503,7 @@ mod tests {
             &segs,
             &[],
             &["Ada".into()],
+            &["Kubernetes".into(), "WebGraph".into()],
             false,
         );
         let prefix_at = p
@@ -464,12 +514,34 @@ mod tests {
         let new_at = p.find("#9 [01:00] S0: Hello again.").expect("new transcript");
         assert!(prefix_at < mode_at && mode_at < summary_at && summary_at < new_at);
         assert!(p.contains("Expected speakers"));
+        assert!(p.contains("Course vocabulary (correct spellings of the topic's words): Kubernetes, WebGraph"));
     }
 
     #[test]
     fn rewrite_prompt_asks_for_the_full_summary() {
-        let p = digest_prompt(&[], "", &[], &[], &[], true);
+        let p = digest_prompt(&[], "", &[], &[], &[], &[], true);
         assert!(p.contains("Update mode: rewrite"));
         assert!(p.contains("(none yet; this is the start of the talk)"));
+    }
+
+    #[test]
+    fn parses_corrections_and_defaults_them_away() {
+        let d = parse(
+            r#"{"rewrite":false,"summary":"","appends":[],"edits":[],
+            "claims":[],"questions":[],"quote_spans":[],"speaker_intros":[],
+            "corrections":[{"heard":"kubernetis","intended":"Kubernetes","confidence":0.9}]}"#,
+        )
+        .unwrap();
+        assert_eq!(d.corrections.len(), 1);
+        assert_eq!(d.corrections[0].heard, "kubernetis");
+        assert_eq!(d.corrections[0].intended, "Kubernetes");
+        assert!((d.corrections[0].confidence - 0.9).abs() < 1e-12);
+        // Output from before corrections existed still parses.
+        let old = parse(
+            r#"{"summary":"Panel on local-first AI.","claims":[],"questions":[],
+            "quote_spans":[],"speaker_intros":[]}"#,
+        )
+        .unwrap();
+        assert!(old.corrections.is_empty());
     }
 }

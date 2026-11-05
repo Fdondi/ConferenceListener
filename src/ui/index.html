@@ -59,6 +59,14 @@ nav button { border: 0; background: none; padding: 10px 14px; cursor: pointer; c
   border-bottom: 3px solid transparent; }
 nav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
 
+/* Sub-tabs inside a section: the feed and the moments list grouped by item kind */
+.subnav { display: flex; gap: 2px; flex-wrap: wrap; margin: 0 0 10px; border-bottom: 1px solid var(--line); }
+.subnav button { border: 0; background: none; padding: 6px 10px; cursor: pointer; color: var(--muted);
+  border-bottom: 2px solid transparent; font-size: 13px; }
+.subnav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--spot); font-weight: 600; }
+.subnav .n { font-size: 11px; background: var(--sunk); border-radius: 999px; padding: 1px 6px; margin-left: 5px; color: var(--muted); }
+.subnav button[aria-selected="true"] .n { background: var(--spot-soft); color: var(--ink); }
+
 main { padding: 20px; max-width: 1380px; margin: 0 auto; }
 section[hidden] { display: none; }
 h2 { font-size: 15px; margin: 0 0 10px; font-weight: 650; }
@@ -96,6 +104,27 @@ textarea { min-height: 64px; resize: vertical; }
   border-radius: 999px; padding: 4px 12px 4px 8px; cursor: pointer; font-size: 14px; }
 .chip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 .chip small { color: var(--muted); }
+.chip.on { border-color: var(--ink); background: var(--spot-soft); font-weight: 600; }
+.chip.static { cursor: default; }
+/* Course preset vocabulary, shown in the Before tab */
+.vocab { display: flex; flex-wrap: wrap; gap: 6px; max-height: 190px; overflow-y: auto;
+  padding: 8px; background: var(--sunk); border-radius: 6px; }
+.vocab .chip { padding: 2px 10px; font-size: 13px; }
+
+/* Weekly calendar of the courses' time slots (Courses tab): one column per day,
+   blocks positioned by time within the column. */
+.cal { display: grid; grid-template-columns: 44px repeat(7, 1fr); gap: 2px 6px; font-size: 12px; }
+.cal .cal-h { color: var(--muted); text-align: right; padding: 0 6px 2px 0; }
+.cal .cal-d { color: var(--muted); text-align: center; font-weight: 600; padding-bottom: 4px; }
+.cal .cal-d.today { color: var(--live); }
+.cal .cal-hours { position: relative; color: var(--muted); }
+.cal .cal-hours span { position: absolute; right: 6px; transform: translateY(-50%); }
+.cal .cal-col { position: relative; background: var(--sunk); border-radius: 4px; }
+.cal .cal-col.today { outline: 2px solid var(--live); outline-offset: -2px; }
+.cal .cal-block { position: absolute; left: 2px; right: 2px; border-radius: 4px; padding: 1px 5px;
+  background: var(--spot-soft); border: 1px solid var(--spot); overflow: hidden; cursor: pointer; line-height: 1.25; }
+.cal .cal-block b { font-weight: 600; }
+.cal .cal-now { position: absolute; left: 0; right: 0; height: 2px; background: var(--live); }
 
 /* Items */
 .item { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; }
@@ -142,6 +171,12 @@ ol.plain li { margin: 4px 0; }
 .qa { border-top: 1px solid var(--line); padding: 10px 0; }
 .qa .q { font-weight: 600; }
 .qa .a { white-space: pre-wrap; margin: 4px 0; }
+
+/* Session pop-up: inspecting a session (e.g. from the Courses tab) without leaving the
+   current view — while a session is live, the After tab keeps getting pulled back to
+   the running one, so the pop-up is the reliable way to look at another session. */
+#pop { position: fixed; inset: 0; z-index: 50; background: rgba(10, 14, 20, .5); overflow-y: auto; padding: 4vh 16px; }
+#pop .panel { max-width: 920px; margin: 0 auto; }
 </style>
 </head>
 <body>
@@ -167,6 +202,7 @@ ol.plain li { margin: 4px 0; }
   <button role="tab" data-tab="before">Before</button>
   <button role="tab" data-tab="during">During</button>
   <button role="tab" data-tab="after">After</button>
+  <button role="tab" data-tab="courses">Courses</button>
   <button role="tab" data-tab="search">Search</button>
 </nav>
 <main>
@@ -199,27 +235,40 @@ ol.plain li { margin: 4px 0; }
 <section id="before" hidden>
   <div class="cols">
     <div class="panel">
-      <h2>Prepare a session</h2>
-      <p class="muted small">Fetches the event pages now, while you are online. Nothing is recorded yet.</p>
+      <h2>Prepare a course</h2>
+      <p class="muted small">Fetches the event pages now, while you are online. The URLs, the recording rules and the vocabulary belong to the course — every session (lesson) in it reuses them. Nothing is recorded yet.</p>
+      <label class="field"><span>Course</span>
+        <select id="pCourseSel"><option value="">New course…</option></select></label>
+      <label class="field" id="pSlugRow" hidden><span>Course slug (the preset file name)</span><input type="text" id="pSlug" placeholder="probabilistic-ai"></label>
+      <label class="field"><span>Title</span><input type="text" id="pTitle" placeholder="Probabilistic AI seminar"></label>
       <label class="field"><span>Event pages (one URL per line)</span><textarea id="pUrls" placeholder="https://…/sessions/inference-at-scale"></textarea></label>
-      <label class="field"><span>Recording or code-of-conduct page (optional)</span><input type="url" id="pRules"></label>
-      <label class="field"><span>Title (optional)</span><input type="text" id="pTitle"></label>
-      <label class="field"><span>Speakers you expect, one per line: Name, Affiliation</span><textarea id="pSpeakers"></textarea></label>
+      <label class="field"><span>Recording or code-of-conduct page (one URL per line, optional)</span><textarea id="pRules" rows="2"></textarea></label>
+      <label class="field"><span>Add speakers to the course permanently, one per line: Name, Affiliation</span><textarea id="pSpeakers"></textarea></label>
       <label class="field"><span>Language</span>
         <select id="pLang"><option value="">From the page</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
       <label class="check"><input type="checkbox" id="pCloud"> Read the pages with Claude instead of the local model (sends the public page text)</label>
       <label class="check"><input type="checkbox" id="pHooks"> Draft “talk to them about…” notes with Claude (sends speaker bios and your profile)</label>
-      <div class="row"><button class="btn primary" id="pGo">Prepare session</button>
-        <select id="pSaved" aria-label="Saved preparations"><option value="">Saved preparations…</option></select></div>
+      <div class="row"><button class="btn primary" id="pGo">Prepare course</button><span class="muted small" id="pInfo"></span></div>
       <p class="error" id="pErr"></p>
     </div>
     <div>
-      <div class="panel" id="primeView"><p class="empty">Prepare a session or pick a saved one to see its speakers and recording rules.</p></div>
+      <div class="panel" id="primeView"><p class="empty">Prepare a course, or pick an existing one, to see its pages, recording rules, vocabulary and speakers.</p></div>
       <div class="panel" style="margin-top:20px">
         <h2>Start listening</h2>
-        <label class="field"><span>Title</span><input type="text" id="lTitle"></label>
+        <label class="field"><span>Course (reuses its pages, rules, vocabulary and speakers; optional)</span>
+          <select id="lCourse"><option value="">Not in a course</option></select></label>
+        <p class="muted small" id="lCourseInfo"></p>
+        <p class="muted small" id="lAuto" hidden></p>
+        <label class="field"><span>Title (optional — defaults to the course title)</span><input type="text" id="lTitle"></label>
+        <p class="muted small" id="lDate"></p>
+        <label class="field"><span>Notes for this session (optional)</span><textarea id="lNotes" rows="2" placeholder="Anything already known about this session…"></textarea></label>
+        <div id="lSpeakersBox" hidden>
+          <span class="small muted" style="display:block;margin-bottom:6px">Speakers in this session — pick from the course's list:</span>
+          <div class="speakers" id="lSpeakers"></div>
+          <label class="field"><span>Add speakers for this session only, one per line: Name, Affiliation</span><textarea id="lExtraSpeakers" rows="2"></textarea></label>
+        </div>
         <label class="field"><span>Language</span>
-          <select id="lLang"><option value="">Default (config / preparation)</option><option value="auto">Detect from the first seconds</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
+          <select id="lLang"><option value="">Default (course / config)</option><option value="auto">Detect from the first seconds</option><option>en</option><option>it</option><option>de</option><option>fr</option><option>es</option></select></label>
         <label class="check"><input type="checkbox" id="lKeep"> Keep the audio (off by default; transcription happens in place)</label>
         <label class="check"><input type="checkbox" id="lNoCloud"> No Claude calls in this session</label>
         <label class="check" id="lAckRow" hidden><input type="checkbox" id="lAck"> I have read the recording rules and may record this session</label>
@@ -254,6 +303,7 @@ ol.plain li { margin: 4px 0; }
       <div class="panel drafts" id="drafts" hidden></div>
       <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
       <h2>Feed</h2>
+      <div class="subnav" id="feedTabs" role="tablist"></div>
       <div id="feed"><p class="empty">Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.</p></div>
     </div>
     <div>
@@ -289,6 +339,7 @@ ol.plain li { margin: 4px 0; }
       <h2 style="margin-top:20px">For me</h2>
       <div id="forme"></div>
       <h2 style="margin-top:20px">Moments</h2>
+      <div class="subnav" id="momentsTabs" role="tablist"></div>
       <div class="timeline" id="timeline"></div>
     </div>
     <div>
@@ -296,6 +347,44 @@ ol.plain li { margin: 4px 0; }
       <h2>Transcript</h2>
       <div class="transcript" id="fullTranscript"></div>
     </div>
+  </div>
+</section>
+
+<section id="courses" hidden>
+  <div class="panel">
+    <h2>Assign sessions to a course</h2>
+    <p class="muted small">A recording always belongs to its session, but a session can exist without a course — when there was no time to prepare one before listening. Sessions recorded without a course are listed right here; click a session's title to open its summary in a pop-up (this also works while you are recording), “Rename” renames it. Tick one or more sessions (the weekday helps to remember which course it might have been) and choose where they go: an existing course, a new one, or keep them unassigned — those move to the bottom list. Once in a course, its preset (vocabulary, recording rules, speakers) applies to the lesson from now on.</p>
+    <div id="cUnassigned"></div>
+    <div class="row" style="margin-top:12px">
+      <label class="check"><input type="radio" name="asTarget" id="asTargetExisting" checked> Existing course</label>
+      <select id="asCourse" style="width:auto"></select>
+    </div>
+    <div class="row">
+      <label class="check"><input type="radio" name="asTarget" id="asTargetNew"> New course</label>
+      <input type="text" id="asSlug" placeholder="slug — letters, digits, - _" style="width:210px">
+      <input type="text" id="asTitle" placeholder="Course title" style="width:240px">
+      <span class="muted small">empty is fine — “Prepare course” in the Before tab fills it in later</span>
+    </div>
+    <div class="row">
+      <label class="check"><input type="radio" name="asTarget" id="asTargetNone"> Keep unassigned (move out of the course, into the bottom list)</label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn primary" id="asGo" disabled>Assign selected</button>
+      <span class="muted small" id="asInfo"></span>
+    </div>
+    <p class="error" id="asErr"></p>
+  </div>
+  <div class="panel">
+    <h2>Calendar</h2>
+    <p class="muted small">The active courses' weekly time slots. A course whose slot contains now (or starts within 30&nbsp;min) is auto-assigned when a session starts without a course. Inactive courses are hidden here.</p>
+    <div class="cal" id="cal"></div>
+  </div>
+  <h2 style="margin-top:20px">Courses</h2>
+  <div id="cList"></div>
+  <h2 style="margin-top:20px">Kept unassigned</h2>
+  <div class="panel">
+    <p class="muted small">Only sessions you explicitly moved out of a course with “Keep unassigned” land here. Sessions that were never in a course stay in the top list.</p>
+    <div id="cKept"></div>
   </div>
 </section>
 
@@ -308,6 +397,20 @@ ol.plain li { margin: 4px 0; }
   <div id="sResults"></div>
 </section>
 </main>
+
+<div id="pop" hidden>
+  <div class="panel">
+    <div class="row" style="justify-content:space-between">
+      <h2 id="popTitle" style="margin:0">Session</h2>
+      <div class="row">
+        <a class="btn" id="popMd" href="#">Export Markdown</a>
+        <button class="btn" id="popTab" title="Open this session in the After tab (while another session is live, that tab follows the live one)">Open in After tab</button>
+        <button class="btn" id="popClose">Close</button>
+      </div>
+    </div>
+    <div id="popBody"></div>
+  </div>
+</div>
 
 <script>
 "use strict";
@@ -324,7 +427,9 @@ async function api(path, body) {
   return v;
 }
 
-const S = { id: null, data: null, lastSeg: 0, status: null, tab: "before", prime: null, primeFile: "" };
+const S = { id: null, data: null, lastSeg: 0, status: null, tab: "before", course: null, courseList: [],
+  courseGroups: null, courseSel: new Set(), popId: null, feedTab: "all", momentsTab: "all" };
+try { S.feedTab = localStorage.getItem("tl.feedTab") || "all"; S.momentsTab = localStorage.getItem("tl.momentsTab") || "all"; } catch {}
 
 // ---- tabs -------------------------------------------------------------------------
 function showTab(tab) {
@@ -335,6 +440,8 @@ function showTab(tab) {
   history.replaceState(null, "", "#" + tab);
   if (tab === "after") renderAfter();
   if (tab === "profile") loadProfile();
+  if (tab === "before") renderLDate();
+  if (tab === "courses") loadCoursesTab();
 }
 document.addEventListener("click", (e) => {
   const a = e.target.closest("[data-tab-link]");
@@ -365,6 +472,7 @@ async function pollStatus() {
     if (lv.error) $("lErr").textContent = "Stopped: " + lv.error;
     updateWaitNote();
     updatePauseBtn();
+    updateFinalizeBtn();
   } catch (e) { /* server restarting */ }
 }
 
@@ -447,17 +555,28 @@ function updateSpend() {
 }
 
 // ---- sessions ---------------------------------------------------------------------
+// Lessons grouped by course: the picker's optgroups are the courses, the options the
+// lessons (a lesson's recordings are visible in its report).
 async function loadSessions(select) {
-  const list = await api("/api/sessions");
+  const groups = await api("/api/courses");
+  const flat = groups.flatMap((g) => g.lessons);
   const sel = $("sessionSel");
-  sel.innerHTML = list.length ? "" : "<option value=''>No sessions yet</option>";
-  for (const s of list) {
+  sel.innerHTML = flat.length ? "" : "<option value=''>No sessions yet</option>";
+  const add = (s) => {
     const o = document.createElement("option");
     o.value = s.id;
     o.textContent = `${s.title} — ${s.started_at.slice(0, 16).replace("T", " ")}`;
-    sel.appendChild(o);
+    return o;
+  };
+  const oneUngrouped = groups.length === 1 && !groups[0].course;
+  for (const g of groups) {
+    if (oneUngrouped) { for (const s of g.lessons) sel.appendChild(add(s)); continue; }
+    const og = document.createElement("optgroup");
+    og.label = g.course ? `${g.course.title} · ${g.course.slug}` : "Not in a course";
+    for (const s of g.lessons) og.appendChild(add(s));
+    sel.appendChild(og);
   }
-  const want = select || S.id || (list[0] && list[0].id);
+  const want = select || S.id || (flat[0] && flat[0].id);
   if (want) { sel.value = want; await openSession(want); }
 }
 $("sessionSel").onchange = (e) => openSession(e.target.value);
@@ -512,6 +631,32 @@ function renderSpeakers() {
 
 // ---- items ------------------------------------------------------------------------
 const KIND = { claim: "Claim", ask: "Ask", quote: "Quote", takeaway: "Takeaway", hook: "Talk to them", question: "Question" };
+// Sub-tabs group the feed and the moments list by kind. Window extractions call
+// questions "ask" and digests call them "question"; escalations produce the
+// "takeaway"/"hook" pair, shown together.
+const TABS = [["all", "All"], ["claim", "Claims"], ["question", "Questions"], ["quote", "Quotes"], ["hook", "Hooks & takeaways"]];
+const tabOf = (k) => (k === "ask" || k === "question") ? "question" : (k === "takeaway" || k === "hook") ? "hook" : k;
+const EMPTY_FEED = {
+  all: "Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.",
+  claim: "No claims yet — they appear as the LLM digests the talk.",
+  question: "No questions recorded yet.",
+  quote: "No quotes recorded yet.",
+  hook: "No hooks or takeaways yet — press “Ask Claude” on a claim, question or quote.",
+};
+/** Build the kind sub-tabs with counts; kinds with no items are hidden. */
+function subTabs(el, items, current, onPick) {
+  el.innerHTML = "";
+  for (const [key, label] of TABS) {
+    const n = key === "all" ? items.length : items.filter((it) => tabOf(it.kind) === key).length;
+    if (key !== "all" && !n) continue;
+    const b = document.createElement("button");
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(key === current));
+    b.innerHTML = `${label}<span class="n">${n}</span>`;
+    b.onclick = () => onPick(key);
+    el.appendChild(b);
+  }
+}
 function isSpot(it) {
   const hit = S.status ? S.status.hit_score : 0.7;
   return it.kind === "hook" || it.kind === "takeaway" || (it.rel.for_me ?? 0) >= hit;
@@ -563,9 +708,8 @@ function dedupeQuotes(ranked) {
   return out;
 }
 
-function renderDuring(newSegs, full) {
-  renderSpeakers();
-  renderDigest();
+/** Pinned spots plus the feed, filtered by the selected kind sub-tab. */
+function renderFeed() {
   const items = [...S.data.items].sort((a, b) => b.id - a.id);
   const pinned = $("pinned"), feed = $("feed");
   pinned.innerHTML = ""; feed.innerHTML = "";
@@ -574,8 +718,22 @@ function renderDuring(newSegs, full) {
   for (const it of spots) pinned.appendChild(itemEl(it));
   $("pinnedBox").hidden = !spots.length;
   const rest = items.filter((it) => !spots.includes(it));
-  if (!rest.length && !spots.length) feed.innerHTML = `<p class="empty">Notable quotes, claims and questions appear here roughly every ten minutes, as the LLM updates the curated summary.</p>`;
-  for (const it of rest.slice(0, 120)) feed.appendChild(itemEl(it));
+  let cur = S.feedTab;
+  if (cur !== "all" && !rest.some((it) => tabOf(it.kind) === cur)) cur = "all";
+  subTabs($("feedTabs"), rest, cur, (k) => {
+    S.feedTab = k;
+    try { localStorage.setItem("tl.feedTab", k); } catch {}
+    renderFeed();
+  });
+  const shown = cur === "all" ? rest : rest.filter((it) => tabOf(it.kind) === cur);
+  if (!shown.length) feed.innerHTML = `<p class="empty">${EMPTY_FEED[cur] || "Nothing here yet."}</p>`;
+  for (const it of shown.slice(0, 120)) feed.appendChild(itemEl(it));
+}
+
+function renderDuring(newSegs, full) {
+  renderSpeakers();
+  renderDigest();
+  renderFeed();
   const pending = S.data.windows.filter((w) => w.status !== "done").length;
   $("dInfo").textContent = `${S.data.windows.length} windows` + (pending ? `, ${pending} waiting for the local model` : "");
   // Transcript: append new segments (turns grouped by speaker).
@@ -682,9 +840,18 @@ function renderAfter(force) {
   if (!forme.length) fm.innerHTML = `<p class="empty">Nothing scored against your profile in this session. Add a profile with <code>tl profile add</code> and run <code>tl relevance</code>.</p>`;
   forme.forEach((it) => fm.appendChild(itemEl(it)));
   const tl = $("timeline"); tl.innerHTML = "";
-  const moments = d.items.filter((i) => ["claim", "ask", "quote", "question"].includes(i.kind)).sort((a, b) => a.t0 - b.t0);
+  const pool = d.items.filter((i) => ["claim", "ask", "quote", "question", "takeaway", "hook"].includes(i.kind))
+    .sort((a, b) => a.t0 - b.t0);
+  let mcur = S.momentsTab;
+  if (mcur !== "all" && !pool.some((it) => tabOf(it.kind) === mcur)) mcur = "all";
+  subTabs($("momentsTabs"), pool, mcur, (k) => {
+    S.momentsTab = k;
+    try { localStorage.setItem("tl.momentsTab", k); } catch {}
+    renderAfter(true);
+  });
+  const moments = mcur === "all" ? pool : pool.filter((it) => tabOf(it.kind) === mcur);
   if (moments.length) moments.forEach((it) => tl.appendChild(itemEl(it)));
-  else tl.innerHTML = `<p class="empty">No notable quotes, claims or questions were recorded.</p>`;
+  else tl.innerHTML = `<p class="empty">${mcur === "all" ? "No notable quotes, claims or questions were recorded." : EMPTY_FEED[mcur] || "Nothing here yet."}</p>`;
   $("marks").innerHTML = d.marks.length ? `<h2>Marked moments</h2><ul>${d.marks.map((m) => `<li><a href="#" data-t="${m.t}">${ts(m.t)}</a> ${esc(m.note || "")}</li>`).join("")}</ul>` : "";
   const ft = $("fullTranscript"); ft.innerHTML = "";
   appendTurns(ft, d.segments);
@@ -731,11 +898,15 @@ function updatePauseBtn() {
   }
 }
 // Warn before reconciling with nothing typed: the notes are the attendee's only
-// contribution to the final report.
+// contribution to the final report. While the session is still recording, say so:
+// finalizing a live session also stops the recording.
 function updateFinalizeBtn() {
   const b = $("aFinalize");
+  const lv = S.status && S.status.live;
+  const live = !!(S.id && lv && lv.running && lv.session_id === S.id);
   const empty = !$("aNotes").value.trim();
-  b.textContent = empty ? "Finalize without your notes" : "Finalize";
+  const base = live ? "Stop & finalize" : "Finalize";
+  b.textContent = empty ? base + " without your notes" : base;
   b.classList.toggle("live", empty);
 }
 $("aNotes").addEventListener("input", updateFinalizeBtn);
@@ -753,7 +924,7 @@ async function runFinalize(b, busyText) {
 }
 $("aFinalize").onclick = async () => {
   const live = S.status?.live?.running && S.status?.live?.session_id === S.id;
-  await runFinalize($("aFinalize"), live ? "Stopping…" : "Reconciling…");
+  await runFinalize($("aFinalize"), live ? "Stopping & compiling report…" : "Compiling report…");
   updateFinalizeBtn();
 };
 // ---- follow-up questions, under the final report ------------------------------------
@@ -791,6 +962,243 @@ $("qaFinalize").onclick = async () => {
 };
 $("aNotes").addEventListener("blur", () => api("/api/notes", { id: S.id, notes: $("aNotes").value }).catch(() => {}));
 
+// ---- courses tab: review courses, move sessions between them and "no course" -------
+// A recording always belongs to its session; a session without a course happens when
+// there was no time to prepare one before listening. Sessions are ticked in the course
+// lists and in the "Not in a course" list at the bottom, then moved with one action.
+const WDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+// Weekday of the calendar date as written in the RFC 3339 timestamp (in the timestamp's
+// own timezone, not the browser's) — "which day of the week was this talk".
+const wday = (iso) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  return m ? WDAYS[new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()] : "?";
+};
+const fmtStarted = (iso) => `${wday(iso)} ${(iso || "").slice(0, 16).replace("T", " ")}`;
+async function loadCoursesTab() {
+  const [groups, list] = await Promise.all([api("/api/courses"), api("/api/course-list")]);
+  S.courseGroups = groups;
+  S.courseList = list;
+  renderCoursesTab();
+}
+const fmtDur = (d) => (d ? ts(d) : "—");
+function updateAsBtn() {
+  const n = S.courseSel.size;
+  $("asGo").disabled = !n;
+  $("asGo").textContent = n ? `Move ${n} session${n > 1 ? "s" : ""}` : "Assign selected";
+}
+/** One tickable session row (used in the course lists and in the bottom list): the
+ * title opens the session's summary, "Rename" renames it, the checkbox selects it. */
+function sessCheckRow(s) {
+  const lab = document.createElement("label");
+  lab.className = "check";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = S.courseSel.has(s.id);
+  cb.onchange = () => { cb.checked ? S.courseSel.add(s.id) : S.courseSel.delete(s.id); updateAsBtn(); };
+  lab.appendChild(cb);
+  lab.insertAdjacentHTML("beforeend",
+    `<span><a href="#" data-open="${esc(s.id)}" title="Open this session's summary in a pop-up"><b>${esc(s.title || s.id)}</b></a> <span class="muted small">${esc(fmtStarted(s.started_at))} · ${fmtDur(s.duration_secs)} · ${s.segments} segs · ${s.recordings} runs · ${esc(s.source_mode)}</span> <button class="btn" data-ren="${esc(s.id)}" title="Rename this session">Rename</button></span>`);
+  lab.querySelector("[data-ren]").onclick = async () => {
+    const t = prompt("Session title", s.title || s.id);
+    if (t === null) return;
+    try {
+      await api("/api/session/title", { id: s.id, title: t });
+      await refreshCoursesData();
+    } catch (e) { $("asErr").textContent = e.message; }
+  };
+  return lab;
+}
+// Clicking a session's title opens its summary in a pop-up: while a session is live the
+// After tab keeps getting pulled back to the running one, so inspection happens in the
+// overlay — it does not touch the selected session, the tab, or the live feed.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-open]");
+  if (!a) return;
+  e.preventDefault();
+  openSessionPop(a.dataset.open);
+});
+async function openSessionPop(id) {
+  S.popId = id;
+  $("pop").hidden = false;
+  $("popTitle").textContent = id;
+  $("popMd").href = "/api/report.md?id=" + encodeURIComponent(id);
+  $("popBody").innerHTML = `<p class="muted small">Loading…</p>`;
+  try { renderSessionPop(await api(`/api/session?id=${encodeURIComponent(id)}`)); }
+  catch (e) { $("popBody").innerHTML = `<p class="error">${esc(e.message)}</p>`; }
+}
+function renderSessionPop(d) {
+  const m = d.meta, f = d.final;
+  $("popTitle").textContent = m.title || m.id;
+  const course = m.course ? ` · course <code>${esc(m.course)}</code>` : "";
+  $("popBody").innerHTML = `
+    <p class="muted small">${esc(fmtStarted(m.started_at))} · ${fmtDur(m.duration)} · ${d.segments.length} segments · ${d.windows.length} windows · ${d.items.length} items · ${d.speakers.length} speakers · ${esc(m.source_mode)}${course}</p>
+    ${f ? `<h3>Final report</h3><p>${esc(f.summary)}</p>
+      ${f.key_points?.length ? `<h3>Key points</h3><ol class="plain">${f.key_points.map((k) => `<li>${esc(k.text)}${k.source === "notes" ? ' <span class="muted">(from my notes)</span>' : ""}</li>`).join("")}</ol>` : ""}
+      ${f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+      <p class="muted small">Reconciled by ${esc(f.written_by || "the local model")}</p>`
+    : `<h3>Curated summary so far</h3>${d.summary ? `<p>${esc(d.summary)}</p>` : `<p class="empty">No digest ran in this session yet — nothing to summarize.</p>`}`}
+    ${d.marks?.length ? `<h3>Marked moments</h3><ul>${d.marks.map((x) => `<li><b>${ts(x.t)}</b> ${esc(x.note || "")}</li>`).join("")}</ul>` : ""}`;
+}
+$("popClose").onclick = () => { $("pop").hidden = true; };
+$("pop").addEventListener("click", (e) => { if (e.target === $("pop")) $("pop").hidden = true; });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("pop").hidden) $("pop").hidden = true; });
+$("popTab").onclick = async () => {
+  const id = S.popId;
+  $("pop").hidden = true;
+  if (!id) return;
+  $("sessionSel").value = id;
+  await openSession(id);
+  showTab("after");
+};
+// Weekly calendar of the active courses' slots. Days are ISO 1=Mon…7=Sun.
+function renderCalendar(list) {
+  const cal = $("cal");
+  const slots = [];
+  for (const c of list) if (c.active) for (const s of c.schedule || []) slots.push({ ...s, course: c });
+  if (!slots.length) {
+    cal.innerHTML = `<p class="empty">No active courses with a schedule yet — set one with “Schedule…” below.</p>`;
+    return;
+  }
+  const hhmm = (t) => { const [h, m] = (t || "0:0").split(":").map(Number); return (h || 0) * 60 + (m || 0); };
+  let lo = 8 * 60, hi = 22 * 60;
+  for (const s of slots) { lo = Math.min(lo, hhmm(s.start)); hi = Math.max(hi, hhmm(s.end || s.start) + 60); }
+  lo = Math.max(6 * 60, Math.floor(lo / 60) * 60);
+  hi = Math.min(23 * 60, Math.ceil(hi / 60) * 60);
+  const hourPx = 34, height = (hi - lo) / 60 * hourPx;
+  const now = new Date();
+  const todayIso = (now.getDay() + 6) % 7 + 1;
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  let html = `<span class="cal-h"></span>` + days.map((d, i) =>
+    `<div class="cal-d${i + 1 === todayIso ? " today" : ""}">${d}${i + 1 === todayIso ? " ·" : ""}</div>`).join("");
+  html += `<div class="cal-hours" style="height:${height}px">` +
+    Array.from({ length: (hi - lo) / 60 + 1 }, (_, i) => {
+      const m = lo + i * 60;
+      return `<span style="top:${(m - lo) / 60 * hourPx}px">${String(Math.floor(m / 60)).padStart(2, "0")}:00</span>`;
+    }).join("") + `</div>`;
+  for (let d = 1; d <= 7; d++) {
+    html += `<div class="cal-col${d === todayIso ? " today" : ""}" style="height:${height}px" data-day="${d}">`;
+    for (const s of slots.filter((x) => x.day === d)) {
+      const start = hhmm(s.start);
+      const end = s.end ? hhmm(s.end) : start + 60;
+      const top = Math.max(0, (start - lo) / 60 * hourPx);
+      const h = Math.max(14, Math.max(0, Math.min(end, hi) - Math.max(start, lo))) / 60 * hourPx;
+      html += `<div class="cal-block" style="top:${top}px;height:${h}px" data-slug="${esc(s.course.slug)}" title="${esc(s.course.title || s.course.slug)} — ${esc(slotText(s))}"><b>${esc(s.start)}</b> ${esc(s.course.title || s.course.slug)}</div>`;
+    }
+    if (d === todayIso && nowMin >= lo && nowMin <= hi)
+      html += `<div class="cal-now" style="top:${(nowMin - lo) / 60 * hourPx}px"></div>`;
+    html += `</div>`;
+  }
+  cal.innerHTML = html;
+  cal.querySelectorAll(".cal-block").forEach((b) => {
+    b.onclick = () => { $("asCourse").value = b.dataset.slug; updateAsBtn(); };
+  });
+}
+const slotText = (s) => s.end ? `${s.start}–${s.end}` : s.start;
+function renderCoursesTab() {
+  const groups = S.courseGroups || [];
+  const list = S.courseList || [];
+  const sel = $("asCourse");
+  sel.innerHTML = list.length
+    ? list.map((c) => `<option value="${esc(c.slug)}">${esc(c.title || c.slug)} · ${esc(c.slug)} (${c.lessons} lessons)</option>`).join("")
+    : `<option value="">No courses yet</option>`;
+  renderCalendar(list);
+  const cl = $("cList");
+  cl.innerHTML = "";
+  if (!list.length) cl.innerHTML = `<p class="empty">No courses yet — prepare one in the Before tab, or open one by moving sessions to a new course above.</p>`;
+  const lessonsBySlug = new Map(groups.filter((g) => g.course).map((g) => [g.course.slug, g.lessons]));
+  for (const c of list) {
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    panel.style.marginBottom = "16px";
+    if (!c.active) panel.style.opacity = "0.65";
+    const lessons = lessonsBySlug.get(c.slug) || [];
+    const sched = (c.schedule || []).map(slotText).join(", ");
+    panel.innerHTML = `
+      <h2>${esc(c.title || c.slug)} <span class="muted small">· ${esc(c.slug)}</span>${c.active ? "" : ` <span class="chip static" title="Inactive: not auto-assigned, hidden from the calendar">inactive</span>`}
+        <button class="btn" data-cren="${esc(c.slug)}" title="Rename the course (title and/or slug)">Rename…</button>
+        <button class="btn" data-csched="${esc(c.slug)}" title="Weekly time slots, e.g. Mon 14:00-16:00, Wed 14:00-16:00">Schedule…</button>
+        <button class="btn" data-cact="${esc(c.slug)}" title="${c.active ? "Deactivate: no auto-assign, hidden from the calendar" : "Activate: auto-assign and show in the calendar"}">${c.active ? "Deactivate" : "Activate"}</button></h2>
+      <p class="muted small">${c.lessons} lesson${c.lessons === 1 ? "" : "s"} · ${c.vocabulary} preset words · ${c.speakers} speakers · ${recLabel({ recording: c.recording }).toLowerCase()}${c.languages?.length ? " · " + esc(c.languages.join(", ")) : ""}</p>
+      <p class="muted small">Schedule: ${sched ? esc(sched) : "— (optional, but recommended: drives auto-assignment and the calendar)"}</p>
+      ${c.urls?.length ? `<p class="small muted">Pages: ${c.urls.map((u) => `<a href="${esc(u)}">${esc(u)}</a>`).join(" · ")}</p>` : ""}`;
+    const box = document.createElement("div");
+    if (lessons.length) for (const s of lessons) box.appendChild(sessCheckRow(s));
+    else box.innerHTML = `<p class="empty">No lessons in this course yet — tick sessions in the bottom list to add them here.</p>`;
+    panel.appendChild(box);
+    cl.appendChild(panel);
+    panel.querySelector("[data-cren]").onclick = async () => {
+      const t = prompt("Course title (leave empty to keep)", c.title || "");
+      if (t === null) return;
+      const ns = prompt("Course slug — the preset file name (leave empty to keep)", c.slug);
+      if (ns === null) return;
+      try {
+        await api("/api/course/rename", { slug: c.slug, title: t, new_slug: ns });
+        await refreshCoursesData();
+      } catch (e) { $("asErr").textContent = e.message; }
+    };
+    panel.querySelector("[data-csched]").onclick = async () => {
+      const cur = (c.schedule || []).map(slotText).join(", ");
+      const t = prompt("Weekly time slots, comma-separated — e.g. Mon 14:00-16:00, Wed 14:00-16:00 (empty clears)", cur);
+      if (t === null) return;
+      try {
+        await api("/api/course/schedule", { slug: c.slug, schedule: t });
+        await refreshCoursesData();
+      } catch (e) { $("asErr").textContent = e.message; }
+    };
+    panel.querySelector("[data-cact]").onclick = async () => {
+      try {
+        await api("/api/course/active", { slug: c.slug, active: !c.active });
+        await refreshCoursesData();
+      } catch (e) { $("asErr").textContent = e.message; }
+    };
+  }
+  // Unassigned sessions split in two: never assigned (top list, in the assign panel)
+  // vs explicitly kept unassigned (bottom list).
+  const un = (groups.find((g) => !g.course) || { lessons: [] }).lessons;
+  const fresh = un.filter((s) => !s.kept_unassigned);
+  const kept = un.filter((s) => s.kept_unassigned);
+  const ub = $("cUnassigned");
+  ub.innerHTML = "";
+  if (!fresh.length) ub.innerHTML = `<p class="empty">No unassigned sessions — everything is in a course (or kept unassigned below).</p>`;
+  for (const s of fresh) ub.appendChild(sessCheckRow(s));
+  const kb = $("cKept");
+  kb.innerHTML = "";
+  if (!kept.length) kb.innerHTML = `<p class="empty">Nothing kept unassigned yet — tick sessions in a course and choose “Keep unassigned”.</p>`;
+  for (const s of kept) kb.appendChild(sessCheckRow(s));
+  updateAsBtn();
+}
+async function refreshCoursesData() {
+  await loadSessions(S.id);
+  await loadCourses();
+  await loadCoursesTab();
+}
+$("asGo").onclick = async () => {
+  const ids = [...S.courseSel];
+  $("asErr").textContent = ""; $("asInfo").textContent = "";
+  if (!ids.length) return;
+  try {
+    let course = null, note;
+    if ($("asTargetNone").checked) {
+      note = "kept unassigned (moved to the bottom list)";
+    } else if ($("asTargetNew").checked) {
+      const slug = $("asSlug").value.trim();
+      if (!slug) throw new Error("Give the new course a slug (letters, digits, - and _).");
+      course = (await api("/api/course/create", { slug, title: $("asTitle").value })).course.slug;
+      $("asSlug").value = ""; $("asTitle").value = "";
+      note = `moved to the new course ${course}`;
+    } else {
+      course = $("asCourse").value;
+      if (!course) throw new Error("No existing course — pick one, open a new one, or choose “Keep unassigned”.");
+      note = `moved to ${course}`;
+    }
+    const r = await api("/api/sessions/course", { ids, course });
+    S.courseSel.clear();
+    $("asInfo").textContent = `${r.assigned} session${r.assigned > 1 ? "s" : ""} ${note}.`;
+    await refreshCoursesData();
+  } catch (e) { $("asErr").textContent = e.message; }
+};
+
 // ---- search -----------------------------------------------------------------------
 async function doSearch() {
   const q = $("sQuery").value.trim(); if (!q) return;
@@ -815,50 +1223,150 @@ async function doSearch() {
 $("sGo").onclick = doSearch;
 $("sQuery").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
 
-// ---- before -----------------------------------------------------------------------
-function renderPrime(p) {
-  S.prime = p;
-  const r = p.rules || {};
-  const recLabel = { allowed: "Recording allowed", not_allowed: "Recording not allowed", ask_first: "Ask before recording", unclear: "Recording rules unclear" }[r.recording] || "Recording rules unclear";
+// ---- before: prepare a course ------------------------------------------------------
+// The course holds what never changes between its sessions: the event pages, the
+// recording rules (code of conduct), the vocabulary and the speaker list. A session
+// adds only the date (automatic), an optional title, notes and the speakers present.
+function recLabel(r) {
+  return { allowed: "Recording allowed", not_allowed: "Recording not allowed", ask_first: "Ask before recording", unclear: "Recording rules unclear" }[r.recording] || "Recording rules unclear";
+}
+function renderCourse(c) {
+  S.course = c;
+  const r = c.rules || {};
+  const vocab = c.vocabulary || [];
   $("primeView").innerHTML = `
-    <h2>${esc(p.title)}</h2>
-    <p class="muted small">${esc([p.date, p.venue, (p.languages || []).join(", ")].filter(Boolean).join(" · "))}</p>
-    ${p.abstract ? `<p>${esc(p.abstract)}</p>` : ""}
-    <div class="rules ${esc(r.recording || "unclear")}"><b>${recLabel}</b>${r.summary ? ". " + esc(r.summary) : ""}
+    <h2>${esc(c.title)}</h2>
+    <p class="muted small">${esc([c.date, c.venue, (c.languages || []).join(", ")].filter(Boolean).join(" · "))}</p>
+    ${c.abstract ? `<p>${esc(c.abstract)}</p>` : ""}
+    ${c.urls?.length ? `<p class="small muted">Pages:<br>${c.urls.map((u) => `<a href="${esc(u)}">${esc(u)}</a>`).join("<br>")}</p>` : ""}
+    <div class="rules ${esc(r.recording || "unclear")}"><b>${recLabel(r)}</b>${r.summary ? ". " + esc(r.summary) : ""}
       ${(r.excerpts || []).map((e) => `<blockquote>${esc(e)}</blockquote>`).join("")}
       ${!r.excerpts?.length ? `<div class="muted small">No rules found on the pages. Check with the organisers; in Switzerland, recording non-public conversations without consent is an offence.</div>` : ""}</div>
-    ${p.speakers?.length ? `<h3>Speakers</h3><ul>${p.speakers.map((s) => `<li><b>${esc(s.name)}</b>${s.affiliation ? ", " + esc(s.affiliation) : ""}${s.role ? ` <span class="muted">(${esc(s.role)})</span>` : ""}</li>`).join("")}</ul>` : ""}
-    ${p.shortlist?.length ? `<h3>Worth talking to</h3>${p.shortlist.map((e) => `<div class="item spot"><div class="meta"><span class="kind">${esc(e.speaker)}</span>${e.themes.map((t) => `<span>${esc(t[1])}</span>`).join("")}</div>${e.hook ? `<div class="text">${esc(e.hook)}</div>` : ""}${e.opener ? `<div class="why">“${esc(e.opener)}”</div>` : ""}</div>`).join("")}` : ""}`;
-  $("lTitle").value = p.title || "";
+    <h3>Vocabulary (${vocab.length} words)</h3>
+    ${vocab.length
+      ? `<div class="vocab">${vocab.map((w) => `<span class="chip static" title="${esc(w.source)}${w.confidence < 1 ? ` · confidence ${w.confidence.toFixed(2)}` : ""}${w.times ? ` · used ${w.times}×` : ""}">${esc(w.word)}</span>`).join("")}</div>`
+      : `<p class="empty">No preset words yet — prepare the course from its event pages.</p>`}
+    ${c.speakers?.length ? `<h3>Speakers (${c.speakers.length})</h3><ul>${c.speakers.map((s) => `<li><b>${esc(s.name)}</b>${s.affiliation ? ", " + esc(s.affiliation) : ""}${s.role ? ` <span class="muted">(${esc(s.role)})</span>` : ""}</li>`).join("")}</ul>` : ""}
+    ${c.shortlist?.length ? `<h3>Worth talking to</h3>${c.shortlist.map((e) => `<div class="item spot"><div class="meta"><span class="kind">${esc(e.speaker)}</span>${e.themes.map((t) => `<span>${esc(t[1])}</span>`).join("")}</div>${e.hook ? `<div class="text">${esc(e.hook)}</div>` : ""}${e.opener ? `<div class="why">“${esc(e.opener)}”</div>` : ""}</div>`).join("")}` : ""}`;
+  // Picking a course here also pre-selects it for the next session.
+  if ([...$("lCourse").options].some((o) => o.value === c.slug)) $("lCourse").value = c.slug;
+  $("lTitle").value ||= c.title || "";
   $("lAckRow").hidden = r.recording === "allowed";
+  renderLCourseInfo(c);
+  renderSessionSpeakers(c);
 }
-async function loadPrimes(select) {
-  const list = await api("/api/primes");
-  const sel = $("pSaved");
-  sel.innerHTML = `<option value="">Saved preparations…</option>` + list.map((p) => `<option value="${esc(p.file)}">${esc(p.title)}</option>`).join("");
-  if (select) sel.value = select;
+function renderLCourseInfo(c) {
+  const r = c.rules || {};
+  $("lCourseInfo").textContent = c
+    ? `${(c.vocabulary || []).length} preset words · ${(c.speakers || []).length} speakers · ${recLabel(r).toLowerCase()}`
+    : "";
 }
-$("pSaved").onchange = async (e) => {
-  S.primeFile = e.target.value;
-  if (!S.primeFile) { S.prime = null; $("lAckRow").hidden = true; return; }
-  renderPrime(await api("/api/prime?file=" + encodeURIComponent(S.primeFile)));
+// The speakers expected in this session: toggleable chips from the course's list,
+// plus free-text additions that live only in this session.
+function renderSessionSpeakers(c) {
+  const wrap = $("lSpeakersBox"), box = $("lSpeakers");
+  wrap.hidden = !c;
+  box.innerHTML = "";
+  (c.speakers || []).forEach((s, i) => {
+    const b = document.createElement("button");
+    b.className = "chip on";
+    b.dataset.name = s.name;
+    b.title = [s.affiliation, s.role].filter(Boolean).join(" · ");
+    b.innerHTML = `<i style="background:var(--s${i % 8})"></i>${esc(s.name)}${s.affiliation ? ` <small>${esc(s.affiliation)}</small>` : ""}`;
+    b.onclick = () => b.classList.toggle("on");
+    box.appendChild(b);
+  });
+  if (!box.children.length) box.innerHTML = `<p class="empty">The course has no speakers yet — add them permanently above, or for this session only below.</p>`;
+}
+async function loadCourses(select) {
+  const list = await api("/api/course-list");
+  S.courseList = list;
+  // Inactive courses stay selectable by hand (marked); they are just never
+  // auto-assigned.
+  $("lCourse").innerHTML = `<option value="">Not in a course</option>` + list
+    .map((c) => `<option value="${esc(c.slug)}">${esc(c.title)} (${c.lessons} lessons, ${c.vocabulary} preset words)${c.active ? "" : " — inactive"}</option>`).join("");
+  $("pCourseSel").innerHTML = `<option value="">New course…</option>` + list.map((c) =>
+    `<option value="${esc(c.slug)}">${esc(c.title)} · ${esc(c.slug)}${c.active ? "" : " (inactive)"}</option>`).join("");
+  if (select) $("pCourseSel").value = select;
+  await checkAutoCourse();
+}
+// If a course is scheduled at this moment and none is selected for the next
+// session, pre-select it and say it was auto-assigned — the user can confirm
+// (leave it) or change it in the dropdown above.
+async function checkAutoCourse() {
+  const el = $("lAuto");
+  try {
+    const r = await api("/api/course/now");
+    if (r.course && !$("lCourse").value) {
+      $("lCourse").value = r.course.slug;
+      renderCourse(r.course);
+      const lang = (r.course.languages || [])[0];
+      if (lang && [...$("lLang").options].some((o) => o.value === lang)) $("lLang").value = lang;
+      el.hidden = false;
+      el.textContent = `Auto-assigned from its schedule (${r.slot}, ${r.in_progress ? "in progress now" : "starting soon"}) — confirm or change the course above.`;
+    } else {
+      el.hidden = true;
+    }
+  } catch { el.hidden = true; }
+}
+$("pCourseSel").onchange = async (e) => {
+  const slug = e.target.value;
+  $("pSlugRow").hidden = !!slug;
+  if (!slug) return;
+  const c = await api("/api/course?slug=" + encodeURIComponent(slug));
+  $("pSlug").value = c.slug;
+  $("pTitle").value = c.title || "";
+  $("pUrls").value = (c.urls || []).join("\n");
+  $("pLang").value = (c.languages || [])[0] || "";
+  renderCourse(c);
 };
 $("pGo").onclick = async () => {
-  const b = $("pGo"); b.disabled = true; b.textContent = "Fetching and reading…"; $("pErr").textContent = "";
+  const b = $("pGo"); b.disabled = true; b.textContent = "Fetching and reading…";
+  $("pErr").textContent = ""; $("pInfo").textContent = "";
+  const slug = $("pCourseSel").value || $("pSlug").value.trim();
   try {
-    const r = await api("/api/prime", {
-      urls: $("pUrls").value, rules_urls: $("pRules").value, title: $("pTitle").value,
+    const r = await api("/api/course/prepare", {
+      slug,
+      title: $("pTitle").value, urls: $("pUrls").value, rules_urls: $("pRules").value,
       speakers: $("pSpeakers").value, languages: $("pLang").value ? [$("pLang").value] : [],
       cloud: $("pCloud").checked, cloud_hooks: $("pHooks").checked });
-    S.primeFile = r.file; await loadPrimes(r.file); renderPrime(r.prime);
+    await loadCourses(r.course.slug);
+    $("pCourseSel").value = r.course.slug;
+    $("pSlugRow").hidden = true;
+    renderCourse(r.course);
+    $("pInfo").textContent = `saved — ${r.course.vocabulary.length} preset words, ${r.course.speakers.length} speakers`;
   } catch (e) { $("pErr").textContent = e.message; }
-  b.disabled = false; b.textContent = "Prepare session";
+  b.disabled = false; b.textContent = "Prepare course";
 };
+$("lCourse").onchange = async (e) => {
+  $("lAuto").hidden = true;  // a manual choice confirms/overrides the auto-assignment
+  const slug = e.target.value;
+  if (!slug) {
+    S.course = null; $("lSpeakersBox").hidden = true; renderLCourseInfo(null);
+    $("lAckRow").hidden = true; return;
+  }
+  const c = await api("/api/course?slug=" + encodeURIComponent(slug));
+  renderCourse(c);
+  const lang = (c.languages || [])[0];
+  if (lang && [...$("lLang").options].some((o) => o.value === lang)) $("lLang").value = lang;
+};
+// The session's date is automatic: it is the start time recorded when listening begins.
+function renderLDate() {
+  $("lDate").textContent = "Date: " + new Date().toISOString().slice(0, 10) + " (set automatically when the session starts)";
+}
 $("lStart").onclick = async () => {
   $("lErr").textContent = "";
+  const speakers = [...$("lSpeakers").querySelectorAll(".chip.on")].map((b) => b.dataset.name)
+    .concat($("lExtraSpeakers").value.split("\n").map((x) => x.trim()).filter(Boolean));
   try {
-    await api("/api/live/start", { title: $("lTitle").value, prime: S.primeFile, language: $("lLang").value,
+    const r = await api("/api/live/start", { course: $("lCourse").value, title: $("lTitle").value,
+      notes: $("lNotes").value, speakers,
+      language: $("lLang").value,
       keep_audio: $("lKeep").checked, no_cloud: $("lNoCloud").checked, rules_ack: $("lAck").checked });
+    if (r.course_auto) {
+      $("lAuto").hidden = false;
+      $("lAuto").textContent = `Auto-assigned to ${r.course_auto.slug} (${r.course_auto.slot}) — change the course in the Before tab and restart if wrong.`;
+    }
     setTimeout(async () => { await pollStatus(); showTab("during"); }, 1500);
   } catch (e) { $("lErr").textContent = e.message; }
 };
@@ -940,10 +1448,10 @@ $("ivGo").onclick = async () => {
   const fromHash = location.hash.slice(1);
   await pollStatus();
   if (S.status && !S.status.profile) tab = "profile";   // first thing to set up
-  if (["profile", "before", "during", "after", "search"].includes(fromHash)) tab = fromHash;
+  if (["profile", "before", "during", "after", "courses", "search"].includes(fromHash)) tab = fromHash;
   showTab(tab);
   await loadSessions(S.status?.live?.session_id);
-  await loadPrimes();
+  await loadCourses();
   setInterval(pollStatus, 2000);
   setInterval(() => { if (S.id && (S.tab === "during" || S.status?.live?.running)) refresh().catch(() => {}); }, 2500);
 })();

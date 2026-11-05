@@ -28,6 +28,7 @@ use crate::asr::{self, Segment, SegmentBuilder};
 use crate::audio::{AudioSource, FileSource, MicSource, MicStats, PrefixedSource, probe_duration};
 use crate::cloud::CloudClient;
 use crate::config::Config;
+use crate::course::Course;
 use crate::escalate::Escalator;
 use crate::fmt_ts;
 use crate::items;
@@ -55,6 +56,8 @@ pub struct ProcessOptions {
     /// Database path (default: `<sessions_dir>/<session id>.sqlite`).
     pub db: Option<PathBuf>,
     pub prime: Option<Prime>,
+    /// Course slug: this lesson joins the course and reuses its shared preset.
+    pub course: Option<String>,
     /// Language override (`en`, `it`, `auto`, …); default from config / priming.
     pub language: Option<String>,
     /// Never call the cloud during this session.
@@ -64,8 +67,12 @@ pub struct ProcessOptions {
 #[derive(Debug, Clone, Default)]
 pub struct LiveOptions {
     pub title: Option<String>,
+    /// Manual notes for this session, stored at creation (the After tab's notes box).
+    pub notes: Option<String>,
     pub db: Option<PathBuf>,
     pub prime: Option<Prime>,
+    /// Course slug: this lesson joins the course and reuses its shared preset.
+    pub course: Option<String>,
     pub language: Option<String>,
     pub no_llm: bool,
     pub no_cloud: bool,
@@ -193,14 +200,24 @@ pub struct Analyzer {
     pub cloud: Option<CloudClient>,
     expected: Vec<String>,
     prime: Option<Prime>,
+    /// The lesson's course: its preset feeds the digest prompt and collects the
+    /// model's confident mistranscription corrections.
+    pub course: Option<Course>,
 }
 
 impl Analyzer {
     /// `use_llm`: connect to llama-server (skipped if unreachable). A session run calls
     /// `model_servers::prepare_for_session` first, which starts a local server in the
     /// background; the client is kept while that start is in flight. `use_cloud`: allow
-    /// cloud calls if credentials exist.
-    pub fn new(cfg: &Config, use_llm: bool, use_cloud: bool, prime: Option<Prime>) -> Result<Self> {
+    /// cloud calls if credentials exist. `course`: the lesson's course preset, when the
+    /// lesson belongs to one.
+    pub fn new(
+        cfg: &Config,
+        use_llm: bool,
+        use_cloud: bool,
+        prime: Option<Prime>,
+        course: Option<Course>,
+    ) -> Result<Self> {
         let llm = if use_llm {
             let c = LlamaClient::new(&cfg.llm)?;
             if c.healthy() || crate::model_servers::llm_starting() {
@@ -259,6 +276,7 @@ impl Analyzer {
             cloud,
             expected,
             prime,
+            course,
         })
     }
 
@@ -284,6 +302,20 @@ impl Analyzer {
         let (first, last) = (span.first().unwrap(), span.last().unwrap());
         let segments = store.segments_in_range(first.seg_first, last.seg_last)?;
         let speakers = store.speakers()?;
+        // The course preset joins the prompt: its speakers to spell-check names against,
+        // its vocabulary so the model can spot (and report) mistranscribed topic words.
+        let mut expected = self.expected.clone();
+        let vocabulary = match &self.course {
+            Some(c) => {
+                for s in &c.speakers {
+                    if !expected.iter().any(|e| e.eq_ignore_ascii_case(&s.name)) {
+                        expected.push(s.name.clone());
+                    }
+                }
+                c.words()
+            }
+            None => Vec::new(),
+        };
         let prev = store.latest_summary()?.unwrap_or_default();
         // Past stretches stay in the prompt as a stable prefix until the budget forces
         // a compaction; the plan is rebuilt from the stored digest rows, so live runs
@@ -301,8 +333,16 @@ impl Analyzer {
                 self.cfg.digest.compact_tokens
             );
         }
-        match digest::run_digest(llm, &prev, &prefix, &segments, &speakers, &self.expected, rewrite)
-        {
+        match digest::run_digest(
+            llm,
+            &prev,
+            &prefix,
+            &segments,
+            &speakers,
+            &expected,
+            &vocabulary,
+            rewrite,
+        ) {
             Ok((d, applied, timings)) => {
                 let built = items::build_digest(first, &segments, &applied.summary, &d);
                 for p in &built.speakers {
@@ -324,6 +364,32 @@ impl Analyzer {
                     &applied.summary,
                     &built.items,
                 )?;
+                // The online half of the course loop: mistranscriptions the model is
+                // confident about are saved to the preset, so future lessons in the
+                // course transcribe them right.
+                if let Some(mut course) = self.course.clone() {
+                    let text = segments
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    let mut n = 0;
+                    for c in &d.corrections {
+                        if course.record_correction(&c.heard, &c.intended, c.confidence, &text) {
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        match course.save(&self.cfg) {
+                            Ok(()) => tracing::info!(
+                                "course {}: {n} confirmed mistranscription(s) added to the preset",
+                                course.slug
+                            ),
+                            Err(e) => tracing::warn!("course preset not saved: {e:#}"),
+                        }
+                    }
+                }
                 stats.add(&timings);
                 tracing::info!(
                     "digest [{}–{}]: {} items, {} (+{} appends, {} edits, {} misses), \
@@ -451,9 +517,13 @@ struct SessionSpec {
     title: String,
     source_mode: &'static str,
     source_path: Option<String>,
+    /// Manual notes given at start; stored on a newly created session only.
+    notes: Option<String>,
     db: Option<PathBuf>,
     total_secs: Option<f64>,
     prime: Option<Prime>,
+    /// Course slug: this lesson joins the course and reuses its shared preset.
+    course: Option<String>,
     language: Option<String>,
     use_llm: bool,
     use_cloud: bool,
@@ -476,9 +546,11 @@ pub fn process_file(cfg: &Config, opts: &ProcessOptions) -> Result<ProcessOutcom
             title,
             source_mode: "file",
             source_path: Some(opts.input.display().to_string()),
+            notes: None,
             db: opts.db.clone(),
             total_secs,
             prime: opts.prime.clone(),
+            course: opts.course.clone(),
             language: opts.language.clone(),
             use_llm: !opts.no_llm,
             use_cloud: !opts.no_cloud,
@@ -517,9 +589,11 @@ pub fn live_session(
             title,
             source_mode: "mic",
             source_path: keep.map(|p| p.display().to_string()),
+            notes: opts.notes.clone(),
             db: Some(db),
             total_secs: None,
             prime: opts.prime.clone(),
+            course: opts.course.clone(),
             language: opts.language.clone(),
             use_llm: !opts.no_llm,
             use_cloud: !opts.no_cloud,
@@ -540,11 +614,12 @@ fn default_db(cfg: &Config, title: &str) -> PathBuf {
     ))
 }
 
-/// Pick the transcription language: explicit, else config, `auto` → priming hint, else
-/// language ID on the first seconds of audio.
+/// Pick the transcription language: explicit, else config, `auto` → priming or course
+/// hint, else language ID on the first seconds of audio.
 fn resolve_language(
     cfg: &Config,
     spec: &SessionSpec,
+    course: Option<&Course>,
     source: Box<dyn AudioSource>,
 ) -> Result<(String, Box<dyn AudioSource>)> {
     let wanted = spec
@@ -554,7 +629,12 @@ fn resolve_language(
     if wanted != "auto" {
         return Ok((wanted, source));
     }
-    if let Some(l) = spec.prime.as_ref().and_then(|p| p.languages.first()) {
+    let hint = spec
+        .prime
+        .as_ref()
+        .and_then(|p| p.languages.first())
+        .or_else(|| course.and_then(|c| c.languages.first()));
+    if let Some(l) = hint {
         tracing::info!("language {l} (from priming)");
         return Ok((l.clone(), source));
     }
@@ -590,8 +670,10 @@ fn run_session(
     let session_id = db_path
         .file_stem()
         .map_or("session".into(), |s| s.to_string_lossy().into_owned());
-    // Resuming: continue the stored session — its title, language and priming win
-    // unless given explicitly, and new audio continues the existing transcript timeline.
+    // Resuming: continue the stored session — its title, language, course and priming
+    // win unless given explicitly, and new audio continues the existing transcript
+    // timeline.
+    let course_was_given = spec.course.is_some();
     let (resumed, time_offset) = if spec.resume {
         let store = Store::open(&db_path)?;
         let meta = store.session()?;
@@ -605,10 +687,35 @@ fn run_session(
         if spec.prime.is_none() {
             spec.prime = serde_json::from_value(meta.event_meta).ok();
         }
+        // The stored course wins: a resumed lesson stays in the course it belongs to.
+        match (&spec.course, &meta.course) {
+            (None, _) => spec.course = meta.course.clone(),
+            (Some(given), Some(stored)) if given != stored => {
+                tracing::warn!("resuming a lesson of course {stored}; the --course {given} is ignored");
+                spec.course = meta.course.clone();
+            }
+            _ => {}
+        }
         let end = store.transcript_end()?;
         (Some(store), end)
     } else {
         (None, 0.0)
+    };
+    // The lesson's course preset: shared vocabulary, speakers and language across the
+    // course's lessons. A resumed lesson keeps the course it was started in.
+    let course = match &spec.course {
+        Some(slug) => match Course::load(cfg, slug)? {
+            Some(c) => Some(c),
+            None if course_was_given => anyhow::bail!(
+                "no course {slug:?} in {} (open one with `tl prime --course {slug}`)",
+                cfg.storage.courses_dir.display()
+            ),
+            None => {
+                tracing::warn!("course {slug}'s preset file is gone; continuing without it");
+                None
+            }
+        },
+        None => None,
     };
     if spec.use_llm {
         if let Some(l) = &live {
@@ -621,11 +728,13 @@ fn run_session(
         spec.use_llm,
         spec.use_cloud,
         spec.prime.clone(),
+        course.clone(),
     )?);
     let llm_model = analyzer
         .llm
         .as_ref()
         .map(|c| c.served_model().unwrap_or_else(|| cfg.llm.model.clone()));
+    let fresh = resumed.is_none();
     let store = match resumed {
         Some(s) => s,
         None => Store::create(
@@ -641,6 +750,8 @@ fn run_session(
                 asr_model: None,
                 diar_model: Some(model_label(&cfg.models.diar_onnx)),
                 llm_model,
+                course: spec.course.clone(),
+                kept_unassigned: false,
                 event_meta: spec
                     .prime
                     .as_ref()
@@ -650,6 +761,14 @@ fn run_session(
             },
         )?,
     };
+    // Notes given at the start of the session land in the manual notes the final
+    // pass reconciles with the transcript (a resumed session keeps its own).
+    if !fresh
+        && let Some(notes) = &spec.notes
+        && !notes.trim().is_empty()
+    {
+        store.set_manual_notes(notes)?;
+    }
     // One recording row per capture run: the wall-clock times it was recorded and the
     // transcript range its audio covers (a resume starts at `time_offset`).
     let recording_id = store.start_recording(time_offset, &now_rfc3339())?;
@@ -672,7 +791,7 @@ fn run_session(
             fmt_ts(time_offset)
         );
     }
-    let (language, mut source) = resolve_language(cfg, &spec, source)?;
+    let (language, mut source) = resolve_language(cfg, &spec, course.as_ref(), source)?;
     tracing::info!("loading ASR + diarization models ({language})…");
     let mut engine = asr::load_engine(cfg, &language)?;
     store.set_asr(
@@ -681,13 +800,18 @@ fn run_session(
         &model_label(&cfg.models.diar_onnx),
     )?;
     let mut segmenter = SegmentBuilder::new(cfg.segment.clone());
-    // Primed vocabulary → post-ASR correction; None when the prime has no words for
-    // this language's model.
-    let mut bias = spec
-        .prime
-        .as_ref()
-        .filter(|p| !p.vocabulary.is_empty())
-        .and_then(|p| VocabBias::build(cfg, &language, &p.vocabulary));
+    // The lesson's vocabulary → post-ASR correction: the course preset's words first
+    // (accumulated across the course's lessons), then this event's primed words.
+    // None when neither has words for this language's model.
+    let mut bias_words: Vec<String> = course.as_ref().map(|c| c.words()).unwrap_or_default();
+    if let Some(p) = &spec.prime {
+        for w in &p.vocabulary {
+            if !bias_words.iter().any(|b| b.eq_ignore_ascii_case(w)) {
+                bias_words.push(w.clone());
+            }
+        }
+    }
+    let mut bias = VocabBias::build(cfg, &language, &bias_words);
     if let Some(l) = &live {
         l.update(|s| s.phase = "transcribing".into());
     }
@@ -821,22 +945,23 @@ fn run_session(
         asr_wall_secs,
         asr_wall_secs / audio_secs.max(1e-9)
     );
-    // Keep score of which primed words the session actually used, per topic tag, so
-    // future primes for the same tag can favour them.
+    // Keep score of which preset words the session actually used, under the course slug
+    // (or the prime's topic tag), so future primes for the same topic can favour them.
+    let tally_tag = spec
+        .course
+        .clone()
+        .or_else(|| spec.prime.as_ref().map(|p| p.topic_tag.clone()))
+        .filter(|t| !t.is_empty());
     if let Some(b) = bias
-        && let Some(tag) = spec
-            .prime
-            .as_ref()
-            .map(|p| p.topic_tag.as_str())
-            .filter(|t| !t.is_empty())
+        && let Some(tag) = tally_tag
     {
         let distinct = b.used().len();
         tracing::info!(
-            "vocabulary: {} corrections, {distinct} of the primed words occurred",
+            "vocabulary: {} corrections, {distinct} of the preset words occurred",
             b.corrections()
         );
         let mut tally = VocabTally::load(cfg);
-        if let Err(e) = tally.record(cfg, tag, b.used()) {
+        if let Err(e) = tally.record(cfg, &tag, b.used()) {
             tracing::warn!("vocabulary tally not written: {e:#}");
         }
     }

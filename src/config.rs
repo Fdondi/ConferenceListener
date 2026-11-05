@@ -191,7 +191,7 @@ impl Default for LlmConfig {
         Self {
             url: "http://127.0.0.1:8080".into(),
             model: "Qwen3-4B-Instruct-2507-Q4_K_M".into(),
-            max_tokens: 700,
+            max_tokens: 3000,
             temperature: 0.2,
             timeout_secs: 300,
             ctx_size: 16384,
@@ -354,12 +354,15 @@ impl Default for UiConfig {
 #[serde(default)]
 pub struct StorageConfig {
     pub sessions_dir: PathBuf,
+    /// Course presets (`<slug>.json`), shared by the lessons of one course.
+    pub courses_dir: PathBuf,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             sessions_dir: "data/sessions".into(),
+            courses_dir: "data/courses".into(),
         }
     }
 }
