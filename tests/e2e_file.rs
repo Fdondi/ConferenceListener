@@ -1,8 +1,8 @@
 //! End-to-end file mode on real models (transcription only, first 60 s).
 //!
 //! Needs the models (scripts/fetch-models.sh) and a recording (scripts/fetch-eval-data.sh):
-//!   TL_MODELS_DIR=models cargo test --release -- --ignored
-//! Optional: TL_TEST_AUDIO=<file> (default data/eval/ES2004a-10min.wav).
+//!   TL_MODELS_DIR=<models root> cargo test --release -- --ignored
+//! Optional: TL_TEST_AUDIO=<file> (default <data root>/eval/ES2004a-10min.wav).
 
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ use talk_listener::store::Store;
 fn process_first_minute_without_llm() {
     let models = PathBuf::from(std::env::var("TL_MODELS_DIR").expect("set TL_MODELS_DIR"));
     let audio = std::env::var("TL_TEST_AUDIO").map_or_else(
-        |_| PathBuf::from("data/eval/ES2004a-10min.wav"),
+        |_| talk_listener::paths::data_root().join("eval/ES2004a-10min.wav"),
         PathBuf::from,
     );
     let dir = tempfile::tempdir().unwrap();

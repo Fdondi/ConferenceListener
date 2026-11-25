@@ -19,6 +19,7 @@ pub mod finalize;
 pub mod items;
 pub mod llm;
 pub mod model_servers;
+pub mod paths;
 pub mod pipeline;
 pub mod prime;
 pub mod profile;

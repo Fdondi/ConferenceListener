@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Download one AMI meeting (ES2004a, 4 speakers, CC BY 4.0) with its reference RTTM,
-# for RTF / DER benchmarking. Output: data/eval/ES2004a.wav, data/eval/ES2004a.rttm
+# for RTF / DER benchmarking. Output: <data>/eval/ES2004a.wav, <data>/eval/ES2004a.rttm
+# (the global data dir: $TL_DATA_DIR, else $XDG_DATA_HOME/talk-listener, else
+# ~/.local/share/talk-listener).
 set -euo pipefail
-cd "$(dirname "$0")/.."
-mkdir -p data/eval
 
-WAV=data/eval/ES2004a.wav
-RTTM=data/eval/ES2004a.rttm
+EVAL_DIR=${TL_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/talk-listener}/eval
+mkdir -p "$EVAL_DIR"
+
+WAV=$EVAL_DIR/ES2004a.wav
+RTTM=$EVAL_DIR/ES2004a.rttm
 
 if [[ ! -s $WAV ]]; then
   curl -fL --retry 3 -o "$WAV.part" \

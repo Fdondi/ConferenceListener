@@ -6,12 +6,12 @@
 //! embedding request. A server that was already up — typically via
 //! `scripts/start-servers.sh` — is left alone.
 //!
-//! The same flags and pid files as that script are used (`data/logs/llm.pid`,
-//! `data/logs/embed.pid`), plus `model-servers.owned` listing only the processes we
+//! The same flags and pid files as that script are used (`<data>/logs/llm.pid`,
+//! `<data>/logs/embed.pid`), plus `model-servers.owned` listing only the processes we
 //! spawned and `<name>.args` with the flags each was started with.
 //!
 //! The LLM's context and KV cache type come from `[llm]`, overridden at runtime from the
-//! web UI header (`data/llm-server.json`). A server we started with other settings is
+//! web UI header (`<data>/llm-server.json`). A server we started with other settings is
 //! restarted with the new ones as soon as no request is running on it.
 
 use std::fs::{self, File, OpenOptions};
@@ -31,8 +31,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LlmConfig};
 
-const LOG_DIR: &str = "data/logs";
-const LLAMA_BIN: &str = "tools/llama/llama-server";
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const WATCH_EVERY: Duration = Duration::from_secs(15);
@@ -198,6 +196,8 @@ mod ffi {
 struct ServerKind {
     name: &'static str,
     model_env: &'static str,
+    /// Model file under the models root (see [`crate::paths::models_root`]), used when
+    /// `model_env` is unset.
     model_default: &'static str,
     /// Flags after `-m <model>`.
     args: fn() -> Vec<String>,
@@ -206,16 +206,46 @@ struct ServerKind {
 const LLM: ServerKind = ServerKind {
     name: "llm",
     model_env: "LLM_MODEL",
-    model_default: "models/llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    model_default: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
     args: llm_args,
 };
 
 const EMBED: ServerKind = ServerKind {
     name: "embed",
     model_env: "EMB_MODEL",
-    model_default: "models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf",
+    model_default: "embed/Qwen3-Embedding-0.6B-Q8_0.gguf",
     args: embed_args,
 };
+
+/// `<data>/logs`: pid files, lock and server logs — from the installed config when there
+/// is one, else the default global data root (see [`crate::paths`]).
+fn log_dir() -> PathBuf {
+    match CONFIG.get() {
+        Some(cfg) => crate::cloud::data_dir(cfg).join("logs"),
+        None => crate::paths::data_root().join("logs"),
+    }
+}
+
+/// The llama-server binary: `$TL_LLAMA_BIN`, next to the `tl` binary, `./tools/llama`
+/// (a repo checkout), or `llama-server` on PATH.
+fn llama_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("TL_LLAMA_BIN").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let next_to_tl = dir.join("llama-server");
+        if next_to_tl.is_file() {
+            return next_to_tl;
+        }
+    }
+    let in_repo = PathBuf::from("tools/llama/llama-server");
+    if in_repo.is_file() {
+        return in_repo;
+    }
+    PathBuf::from("llama-server")
+}
 
 fn llm_args() -> Vec<String> {
     match CONFIG.get() {
@@ -251,12 +281,13 @@ struct Lock {
 
 impl Lock {
     fn acquire() -> Result<Self> {
-        fs::create_dir_all(LOG_DIR)?;
+        let dir = log_dir();
+        fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(Path::new(LOG_DIR).join("model-servers.lock"))?;
+            .open(dir.join("model-servers.lock"))?;
         let rc = unsafe { ffi::flock(file.as_raw_fd(), LOCK_EX) };
         if rc != 0 {
             bail!(
@@ -481,6 +512,11 @@ pub fn stop_if_autostarted() -> Result<()> {
 
 /// Idle-shutdown process. Spawned detached; exits when the servers are no longer ours.
 pub fn watchdog() -> Result<()> {
+    // A fresh process: load the config so the pid files are looked for in the same
+    // `<data>/logs` the parent used.
+    if let Ok(cfg) = Config::load(None) {
+        install(&cfg);
+    }
     let result = watchdog_loop();
     if let Ok(_lock) = Lock::acquire() {
         clear_pid_if_match(&watchdog_pid_path(), std::process::id());
@@ -529,9 +565,9 @@ fn ensure_kind(kind: &ServerKind, base: &str) -> Result<()> {
         if !alive(pid) {
             forget_locked(kind.name, pid);
             bail!(
-                "{} stopped before it was ready; see data/logs/{}.log",
+                "{} stopped before it was ready; see {}",
                 kind.name,
-                kind.name
+                log_dir().join(format!("{}.log", kind.name)).display()
             );
         }
         touch_unlocked();
@@ -546,10 +582,10 @@ fn ensure_kind(kind: &ServerKind, base: &str) -> Result<()> {
 
 fn spawn_and_record(kind: &ServerKind, base: &str, ep: &Endpoint) -> Result<u32> {
     let model = model_path(kind);
-    let bin = PathBuf::from(LLAMA_BIN);
+    let bin = llama_bin();
     if !bin.is_file() {
         bail!(
-            "llama-server binary not found at {} (scripts/setup-llama.sh)",
+            "llama-server binary not found at {} (scripts/setup-llama.sh, or set TL_LLAMA_BIN / PATH)",
             bin.display()
         );
     }
@@ -560,8 +596,9 @@ fn spawn_and_record(kind: &ServerKind, base: &str, ep: &Endpoint) -> Result<u32>
             model.display()
         );
     }
-    fs::create_dir_all(LOG_DIR)?;
-    let log_path = Path::new(LOG_DIR).join(format!("{}.log", kind.name));
+    let logs = log_dir();
+    fs::create_dir_all(&logs)?;
+    let log_path = logs.join(format!("{}.log", kind.name));
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -663,21 +700,25 @@ fn wait_until_healthy(base: &str, pid: Option<u32>, name: &str) -> Result<()> {
         if let Some(pid) = pid
             && !alive(pid)
         {
-            bail!("{name} exited during startup; see data/logs/{name}.log");
+            bail!(
+                "{name} exited during startup; see {}",
+                log_dir().join(format!("{name}.log")).display()
+            );
         }
         thread::sleep(Duration::from_millis(500));
     }
     bail!(
-        "{name} was not ready within {}s; see data/logs/{name}.log",
-        START_TIMEOUT.as_secs()
+        "{name} was not ready within {}s; see {}",
+        START_TIMEOUT.as_secs(),
+        log_dir().join(format!("{name}.log")).display()
     );
 }
 
 fn preflight(kind: &ServerKind) -> Result<()> {
-    let bin = PathBuf::from(LLAMA_BIN);
+    let bin = llama_bin();
     if !bin.is_file() {
         bail!(
-            "llama-server binary not found at {} (scripts/setup-llama.sh)",
+            "llama-server binary not found at {} (scripts/setup-llama.sh, or set TL_LLAMA_BIN / PATH)",
             bin.display()
         );
     }
@@ -848,7 +889,7 @@ fn forget_locked(kind: &str, pid: u32) {
 }
 
 fn write_owned(entries: &[Owned]) -> Result<()> {
-    fs::create_dir_all(LOG_DIR)?;
+    fs::create_dir_all(log_dir())?;
     let mut text = String::new();
     for e in entries {
         text.push_str(&format!("{} {} {}\n", e.kind, e.pid, e.base));
@@ -889,29 +930,29 @@ fn clear_pid_if_match(path: &Path, pid: u32) {
 }
 
 fn pid_path(kind: &str) -> PathBuf {
-    Path::new(LOG_DIR).join(format!("{kind}.pid"))
+    log_dir().join(format!("{kind}.pid"))
 }
 
 fn args_path(kind: &str) -> PathBuf {
-    Path::new(LOG_DIR).join(format!("{kind}.args"))
+    log_dir().join(format!("{kind}.args"))
 }
 
 fn owned_path() -> PathBuf {
-    Path::new(LOG_DIR).join("model-servers.owned")
+    log_dir().join("model-servers.owned")
 }
 
 fn activity_path() -> PathBuf {
-    Path::new(LOG_DIR).join("model-servers.activity")
+    log_dir().join("model-servers.activity")
 }
 
 fn watchdog_pid_path() -> PathBuf {
-    Path::new(LOG_DIR).join("model-servers.watchdog")
+    log_dir().join("model-servers.watchdog")
 }
 
 fn model_path(kind: &ServerKind) -> PathBuf {
     match std::env::var(kind.model_env) {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
-        _ => PathBuf::from(kind.model_default),
+        _ => crate::paths::models_root().join(kind.model_default),
     }
 }
 
@@ -979,11 +1020,12 @@ fn signal(pid: u32, sig: i32) {
 fn note(msg: &str) {
     tracing::info!("{msg}");
     let line = format!("{} {msg}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-    let _ = fs::create_dir_all(LOG_DIR);
+    let dir = log_dir();
+    let _ = fs::create_dir_all(&dir);
     let mut file = match OpenOptions::new()
         .create(true)
         .append(true)
-        .open(Path::new(LOG_DIR).join("model-servers.log"))
+        .open(dir.join("model-servers.log"))
     {
         Ok(f) => f,
         Err(_) => return,

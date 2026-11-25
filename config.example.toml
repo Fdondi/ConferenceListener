@@ -1,10 +1,14 @@
-# Copy to config.toml (read automatically from the working directory) or pass --config.
-# Every key is optional; these are the defaults.
+# Copy to ./config.toml or ~/.config/talk-listener/config.toml (both are read
+# automatically; the working directory's file wins), or pass --config. Every key is
+# optional: unset keys use the defaults noted in the comments. Data and models live in
+# global locations (~/.local/share/talk-listener; override with TL_DATA_DIR / TL_MODELS_DIR),
+# so `tl` finds them from any working directory.
 
 [models]
-asr_dir = "models/asr"                              # encoder(.int8).onnx, decoder_joint(.int8).onnx, tokenizer.model
-diar_onnx = "models/diar/nemotron3_diar_v3.onnx"    # Nemotron-3 Diarization (Sortformer v3)
-multilingual_dir = "models/asr-ml"                  # Nemotron 3.5 streaming ASR (non-English, language ID)
+# Defaults are under the models root ($TL_MODELS_DIR, else <data root>/models):
+# asr_dir = "<models>/asr"                          # encoder(.int8).onnx, decoder_joint(.int8).onnx, tokenizer.model
+# diar_onnx = "<models>/diar/nemotron3_diar_v3.onnx"  # Nemotron-3 Diarization (Sortformer v3)
+# multilingual_dir = "<models>/asr-ml"              # Nemotron 3.5 streaming ASR (non-English, language ID)
 
 [asr]
 threads = 6          # ONNX Runtime intra-op threads; ASR is memory-bound, 4–8 perform alike
@@ -38,7 +42,7 @@ temperature = 0.2
 timeout_secs = 300
 # Launch settings for the llama-server `tl` starts (one started by scripts/start-servers.sh
 # keeps its own: see LLM_CTX / LLM_PARALLEL / LLM_KV there). The web UI header overrides
-# context and KV cache at runtime (data/llm-server.json); the server restarts when idle.
+# context and KV cache at runtime (<data>/llm-server.json); the server restarts when idle.
 ctx_size = 16384         # total context in tokens, split across the slots…
 parallel = 2             # …so each slot gets 8192; a slot needs at least 6100
 kv_cache = "f16"         # f16 | q8_0 (half the KV memory, near-lossless) | q4_0 (a quarter)
@@ -49,7 +53,8 @@ timeout_secs = 60
 query_instruction = "Given a statement made at a talk, retrieve the parts of a personal profile it relates to"
 
 [profile]
-dir = "data/profile"     # profile.toml (curated, editable) + corpus.sqlite (your documents, embedded)
+# dir defaults to <data>/profile: profile.toml (curated, editable) + corpus.sqlite
+# (your documents, embedded)
 chunk_chars = 1200
 prefilter_sim = 0.35     # items at least this similar to a theme go to the LLM for scoring…
 prefilter_top = 5        # …at most this many per window
@@ -59,7 +64,7 @@ hit_score = 0.7          # "for me" score that pins an item and can trigger clou
 enabled = true                     # master switch; credentials: ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN)
 base_url = "https://api.anthropic.com"
 # Default model and effort; the web UI header's picker (Haiku / Sonnet / Opus 5.5, effort,
-# or the local model) overrides both and is saved in data/cloud-choice.json.
+# or the local model) overrides both and is saved in <data>/cloud-choice.json.
 model = "claude-opus-5-5"
 effort = "medium"                  # low | medium | high | xhigh | max
 max_tokens = 8000                  # includes thinking
@@ -73,7 +78,7 @@ session_budget_usd = 2.0           # estimated before each call; calls that woul
 # credit. It isn't started otherwise.
 
 [priming]
-dir = "data/primes"
+# dir defaults to <data>/primes (tl prime writes <title>.json there)
 use_cloud = false        # read event pages with Claude instead of the local LLM
 local_max_chars = 14000  # page text cap for the local LLM (its context is small)
 
@@ -86,5 +91,5 @@ max_lag_secs = 8.0       # warn when the ASR falls this far behind the microphon
 bind = "127.0.0.1:7878"  # keep it on localhost
 
 [storage]
-sessions_dir = "data/sessions"
-courses_dir = "data/courses"  # course presets shared by a course's lessons
+# sessions_dir defaults to <data>/sessions, courses_dir to <data>/courses
+# (course presets shared by a course's lessons)

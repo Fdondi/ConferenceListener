@@ -46,7 +46,7 @@ Reachable means `GET /v1/models` really succeeded in the last 30 seconds, so a c
 Requirements: Rust ≥ 1.88 (edition 2024, let-chains), `ffmpeg`/`ffprobe`, a Vulkan driver for the LLM, and for live mode one of `pw-record` (PipeWire), `parec`, `arecord` or ffmpeg with PulseAudio. `pdftotext` (poppler) is needed only to add PDFs to your profile.
 
 ```sh
-scripts/fetch-models.sh      # ~5 GB: multitalker ASR, diarizer, Qwen3-4B, Qwen3-Embedding-0.6B, Nemotron 3.5 multilingual
+scripts/fetch-models.sh      # ~5 GB into the global models dir: multitalker ASR, diarizer, Qwen3-4B, Qwen3-Embedding-0.6B, Nemotron 3.5 multilingual
 scripts/setup-llama.sh       # prebuilt llama.cpp (Vulkan) into tools/llama
 scripts/fetch-eval-data.sh   # optional: AMI ES2004a meeting + reference RTTM for benchmarks
 cargo build --release        # first build downloads ONNX Runtime
@@ -67,18 +67,20 @@ The LLM's context and KV cache type are set by `ctx_size`, `parallel` and `kv_ca
 cargo install --path .       # copies it to ~/.cargo/bin/tl; re-run after code changes
 ```
 
-The binary is self-contained (ONNX Runtime is linked in), but `tl` looks for `models/`, `data/` and `config.toml` relative to the directory you run it from. Run it from the project directory, or add a shell alias that changes into it first:
+The binary is self-contained (ONNX Runtime is linked in), and all state lives in global locations, so `tl` works from any directory:
 
-```sh
-# ~/.bashrc
-alias tl='(cd "$HOME/Documents/#GitHub/ConferenceListner" && command tl "$@")'
-```
+| What | Where |
+|---|---|
+| data: sessions, courses, profile, primes, logs, cloud log | `~/.local/share/talk-listener` (`$XDG_DATA_HOME/talk-listener`, or `$TL_DATA_DIR` to override) |
+| models | `~/.local/share/talk-listener/models` (`$TL_MODELS_DIR` to override; `scripts/fetch-models.sh` downloads there) |
+| config and `.env` | `./config.toml` / `./.env` when present, else `~/.config/talk-listener/config.toml` / `.env` |
+| llama-server binary | `$TL_LLAMA_BIN`, next to the `tl` binary, `./tools/llama`, or on `PATH` |
 
-With the alias, file arguments resolve relative to the project directory, so give absolute paths (e.g. `tl process ~/Downloads/talk.mp4`).
+The `data/` paths in this README mean the data dir above — e.g. `data/sessions/<id>.sqlite` is `~/.local/share/talk-listener/sessions/<id>.sqlite`. File arguments still resolve relative to your working directory, so give absolute paths for recordings (e.g. `tl process ~/Downloads/talk.mp4`).
 
-To change any setting, copy `config.example.toml` to `config.toml`. Global flags `--threads`, `--max-speakers`, `--latency` and `--llm-url` override the file.
+To change any setting, copy `config.example.toml` to `./config.toml` or `~/.config/talk-listener/config.toml`. Global flags `--threads`, `--max-speakers`, `--latency` and `--llm-url` override the file.
 
-For Claude, set `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`, or log in with `ant auth login`); a `.env` file in the working directory is read at start. Without credentials everything still works on the local LLM, but there are no hooks or debriefs. `[cloud] enabled = false` guarantees that no call is ever made.
+For Claude, set `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`, or log in with `ant auth login`); a `.env` file in the working directory or in `~/.config/talk-listener` is read at start. Without credentials everything still works on the local LLM, but there are no hooks or debriefs. `[cloud] enabled = false` guarantees that no call is ever made.
 
 The model picker in the web UI header chooses **Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5** and the effort (`low` … `max`), or **Local model** (no Claude calls at all, including at Finalize). The choice is saved in `data/cloud-choice.json`, applies from the next call (also inside a running session, and to the CLI), and overrides `[cloud] model` / `effort`. Next to it the header shows what Claude cost for the open talk and since `tl` started. When Claude is chosen but a call fails (offline, DNS, timeout, no credit), Finalize and your requests fall back on the local LLM and say so. Each lesson has a budget, `session_budget_usd` ($2 by default); a Finalize costs about $0.20–0.40.
 

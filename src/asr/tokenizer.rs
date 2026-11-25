@@ -257,8 +257,9 @@ mod tests {
 
     #[test]
     fn real_tokenizers_when_present() {
-        for dir in ["models/asr", "models/asr-ml"] {
-            let path = Path::new(dir).join("tokenizer.model");
+        let root = crate::paths::models_root();
+        for dir in [root.join("asr"), root.join("asr-ml")] {
+            let path = dir.join("tokenizer.model");
             let Ok(data) = std::fs::read(&path) else {
                 continue; // models not fetched: skip, not fail
             };
@@ -266,8 +267,8 @@ mod tests {
                 continue;
             }
             let t = Tokenizer::from_model(&path).unwrap();
-            assert!(!t.unknown("about"), "{dir} should know common words");
-            assert!(t.unknown("huggingface"), "{dir} should not know jargon");
+            assert!(!t.unknown("about"), "{} should know common words", dir.display());
+            assert!(t.unknown("huggingface"), "{} should not know jargon", dir.display());
         }
     }
 }

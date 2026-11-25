@@ -30,6 +30,22 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.19.0] — 2026-11-25
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: data, models and config no longer resolve relative to the working directory, so a
+  globally installed `tl` works from anywhere. New `src/paths.rs`: data root is
+  `$TL_DATA_DIR` / `$XDG_DATA_HOME/talk-listener` / `~/.local/share/talk-listener` (sessions,
+  courses, profile, primes, logs, cloud log, saved model choices all live under it), models
+  root is `$TL_MODELS_DIR` / `<data root>/models`, config is read from `./config.toml` or
+  `~/.config/talk-listener/config.toml` (plus `.env` from both places), and the llama-server
+  binary is found via `$TL_LLAMA_BIN`, next to `tl`, `./tools/llama` or `PATH`. All defaults
+  in `config.rs` point at these roots; `model_servers.rs` derives its log dir from the
+  config instead of a hardcoded `data/logs`. `scripts/fetch-models.sh`, `fetch-eval-data.sh`
+  and `start-servers.sh` use the same global locations. Existing `data/` and `models/` were
+  moved to `~/.local/share/talk-listener/` with symlinks left in the repo, and `.env` copied
+  to `~/.config/talk-listener/`.
+
 ## [0.18.3] — 2026-11-05
 - Agent: claude
 - Conversation/turn: 9/8

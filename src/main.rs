@@ -26,7 +26,8 @@ use talk_listener::{fmt_ts, relevance, report, search, server, text};
     about = "Talk Listener: local speaker-attributed transcription and extraction"
 )]
 struct Cli {
-    /// Config file (default: ./config.toml if present, else built-in defaults).
+    /// Config file (default: ./config.toml or ~/.config/talk-listener/config.toml if
+    /// present, else built-in defaults).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// ASR threads (overrides config).
@@ -368,8 +369,10 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--model-server-watchdog") {
         return talk_listener::model_servers::watchdog();
     }
-    // Load ./.env (if present) before anything reads the environment
-    // (RUST_LOG, ANTHROPIC_API_KEY, …). Never overrides existing vars.
+    // Load the global .env, then ./.env (both if present) before anything reads the
+    // environment (RUST_LOG, ANTHROPIC_API_KEY, …). Never overrides existing vars, so
+    // the working directory's .env wins over the global one.
+    let _ = dotenvy::from_filename(talk_listener::paths::config_root().join(".env"));
     let _ = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
@@ -392,6 +395,7 @@ fn main() -> Result<()> {
     if let Some(u) = cli.llm_url {
         cfg.llm.url = u;
     }
+    cfg.ensure_data_dirs()?;
     talk_listener::model_servers::install(&cfg);
 
     match cli.cmd {

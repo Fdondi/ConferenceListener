@@ -37,10 +37,11 @@ pub struct ModelsConfig {
 
 impl Default for ModelsConfig {
     fn default() -> Self {
+        let m = crate::paths::models_root();
         Self {
-            asr_dir: "models/asr".into(),
-            diar_onnx: "models/diar/nemotron3_diar_v3.onnx".into(),
-            multilingual_dir: "models/asr-ml".into(),
+            asr_dir: m.join("asr"),
+            diar_onnx: m.join("diar/nemotron3_diar_v3.onnx"),
+            multilingual_dir: m.join("asr-ml"),
         }
     }
 }
@@ -167,7 +168,7 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     /// Launch settings for a llama-server `tl` starts itself; one already running (e.g.
     /// from `scripts/start-servers.sh`) keeps its own. The web UI header overrides them
-    /// at runtime (`data/llm-server.json`), restarting the server when it is idle.
+    /// at runtime (`<data>/llm-server.json`), restarting the server when it is idle.
     /// Total context in tokens, shared out across `parallel` slots.
     pub ctx_size: u32,
     /// Server slots, each with its own prompt cache (digests and relevance get one each).
@@ -236,7 +237,7 @@ pub struct ProfileConfig {
 impl Default for ProfileConfig {
     fn default() -> Self {
         Self {
-            dir: "data/profile".into(),
+            dir: crate::paths::data_root().join("profile"),
             chunk_chars: 1200,
             prefilter_sim: 0.35,
             prefilter_top: 5,
@@ -290,7 +291,7 @@ pub struct PrimingConfig {
 impl Default for PrimingConfig {
     fn default() -> Self {
         Self {
-            dir: "data/primes".into(),
+            dir: crate::paths::data_root().join("primes"),
             use_cloud: false,
             local_max_chars: 14_000,
         }
@@ -346,28 +347,52 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            sessions_dir: "data/sessions".into(),
-            courses_dir: "data/courses".into(),
+            sessions_dir: crate::paths::data_root().join("sessions"),
+            courses_dir: crate::paths::data_root().join("courses"),
         }
     }
 }
 
 impl Config {
-    /// Load `path` if given, else `./config.toml` if present, else defaults.
+    /// Load `path` if given, else `./config.toml` or the global config
+    /// (`<config_root>/config.toml`, see [`crate::paths`]) if present, else defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let path = match path {
             Some(p) => p.to_path_buf(),
-            None => {
-                let p = PathBuf::from("config.toml");
-                if !p.exists() {
-                    return Ok(Self::default());
-                }
-                p
-            }
+            None => match crate::paths::config_file() {
+                Some(p) => p,
+                None => return Ok(Self::default()),
+            },
         };
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
         toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    /// Create the standard data directories (idempotent), so a first run finds an
+    /// empty data store under the global data root instead of failing on first write.
+    pub fn ensure_data_dirs(&self) -> Result<()> {
+        for dir in [
+            &self.storage.sessions_dir,
+            &self.storage.courses_dir,
+            &self.profile.dir,
+            &self.priming.dir,
+        ] {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating data directory {}", dir.display()))?;
+        }
+        // The data root itself (cloud log, saved model choices) and the model-server
+        // logs live next to the sessions dir.
+        if let Some(data) = self
+            .storage
+            .sessions_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(data.join("logs"))
+                .with_context(|| format!("creating data directory {}", data.join("logs").display()))?;
+        }
+        Ok(())
     }
 }
 

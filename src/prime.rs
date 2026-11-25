@@ -744,7 +744,7 @@ mod tests {
 
     #[test]
     fn vocabulary_is_grounded_unknown_and_tally_boosted() {
-        if !Path::new("models/asr").join("tokenizer.model").exists() {
+        if !crate::paths::models_root().join("asr/tokenizer.model").exists() {
             return; // models not fetched: skip, not fail
         }
         let mut cfg = Config::default();
