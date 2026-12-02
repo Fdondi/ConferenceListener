@@ -335,9 +335,11 @@ impl Analyzer {
             .map(|c| Escalator::new(c, self.profile.as_ref(), self.rel.as_ref()))
     }
 
-    /// Digest one span of windows: update the running summary — usually by appending the
-    /// new material plus a few exact edits — and keep at most two claims and quotes. LLM
-    /// failures leave the span's windows pending and are not fatal; storage errors are.
+    /// Digest one span of windows: the model writes a new abstract (fed back to it next
+    /// time, so the prompt stays small) and appends the new material in full to the
+    /// running account (shown to the user, never fed back); it also keeps at most two
+    /// claims and quotes. LLM failures leave the span's windows pending and are not
+    /// fatal; storage errors are.
     pub fn digest(
         &self,
         store: &mut Store,
@@ -365,19 +367,10 @@ impl Analyzer {
             None => Vec::new(),
         };
         let prev = store.latest_summary()?.unwrap_or_default();
-        let rewrite =
-            prev.trim().is_empty() || digest::word_count(&prev) > digest::SUMMARY_REWRITE_WORDS;
-        match digest::run_digest(
-            llm,
-            &prev,
-            &segments,
-            &speakers,
-            &expected,
-            &vocabulary,
-            rewrite,
-        ) {
+        let prev_account = store.latest_account()?.unwrap_or_default();
+        match digest::run_digest(llm, &prev, &prev_account, &segments, &speakers, &expected, &vocabulary) {
             Ok((d, applied, timings)) => {
-                let built = items::build_digest(first, &segments, &applied.summary, &d);
+                let built = items::build_digest(first, &segments, &applied.account, &d);
                 for p in &built.speakers {
                     let (name, confidence) =
                         match self.prime.as_ref().and_then(|pr| pr.match_speaker(&p.name)) {
@@ -395,6 +388,7 @@ impl Analyzer {
                     first.id,
                     &ids,
                     &applied.summary,
+                    &applied.account,
                     &built.items,
                 )?;
                 // The online half of the course loop: mistranscriptions the model is
@@ -425,15 +419,14 @@ impl Analyzer {
                 }
                 stats.add(&timings);
                 tracing::info!(
-                    "digest [{}–{}]: {} items, {} (+{} appends, {} edits, {} misses), \
+                    "digest [{}–{}]: {} items, account {} words, abstract {} words (+{} appends), \
                      {:.1} tok/s, prompt {} (cached {})",
                     fmt_ts(first.t_start),
                     fmt_ts(last.t_end),
                     built.items.len(),
-                    if d.rewrite { "rewrite" } else { "update" },
+                    digest::word_count(&applied.account),
+                    digest::word_count(&applied.summary),
                     d.appends.len(),
-                    applied.edits_applied,
-                    applied.edits_skipped,
                     timings.predicted_per_second,
                     timings.prompt_n,
                     timings.cache_n

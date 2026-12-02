@@ -184,7 +184,12 @@ pub struct DigestRow {
     pub id: i64,
     pub t_start: f64,
     pub t_end: f64,
+    /// The compact abstract after this digest: shown on top and fed back to the local model.
     pub summary: String,
+    /// The cumulative full account after this digest: shown to the user, never fed back.
+    pub account: String,
+    /// What this digest added to the account (derived from the previous row's account).
+    pub added: String,
     pub created_at: String,
 }
 
@@ -900,7 +905,8 @@ impl Store {
 
     // ---- digests ----------------------------------------------------------------------
 
-    /// One digest every ~`digest.secs` of audio: the updated curated summary plus the
+    /// One digest every ~`digest.secs` of audio: the new curated `summary` (abstract, fed
+    /// back to the model), the cumulative `account` (full text, user-facing only), and the
     /// items the LLM surfaced (at most two claims, questions and quotes each). Items are
     /// anchored to the first window of the span; `window_ids` are all windows consumed.
     pub fn store_digest_result(
@@ -910,6 +916,7 @@ impl Store {
         anchor_window_id: i64,
         window_ids: &[i64],
         summary: &str,
+        account: &str,
         items: &[ItemRow],
     ) -> Result<i64> {
         let tx = self.conn.transaction()?;
@@ -933,9 +940,9 @@ impl Store {
             )?;
         }
         tx.execute(
-            "INSERT INTO digest (session_id, t_start, t_end, summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.session_id, t_start, t_end, summary, now_rfc3339()],
+            "INSERT INTO digest (session_id, t_start, t_end, summary, account, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![self.session_id, t_start, t_end, summary, account, now_rfc3339()],
         )?;
         let digest_id = tx.last_insert_rowid();
         for id in window_ids {
@@ -946,9 +953,11 @@ impl Store {
     }
 
     /// Mark a digest's span as failed (extraction error): windows stay pending.
+    /// `added` is derived from the previous row's account: the account is append-only, so
+    /// this digest's addition is whatever is not the prefix the previous account had.
     pub fn digests(&self) -> Result<Vec<DigestRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, t_start, t_end, summary, created_at FROM digest
+            "SELECT id, t_start, t_end, summary, account, created_at FROM digest
              WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([&self.session_id], |r| {
@@ -957,15 +966,34 @@ impl Store {
                 t_start: r.get(1)?,
                 t_end: r.get(2)?,
                 summary: r.get(3)?,
-                created_at: r.get(4)?,
+                account: r.get(4)?,
+                added: String::new(),
+                created_at: r.get(5)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows: Vec<DigestRow> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut prev_account = String::new();
+        for d in &mut rows {
+            d.added = d
+                .account
+                .strip_prefix(&prev_account)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&d.account)
+                .to_string();
+            prev_account = d.account.clone();
+        }
+        Ok(rows)
     }
 
-    /// The latest curated summary, when at least one digest ran.
+    /// The latest curated summary (the abstract), when at least one digest ran.
     pub fn latest_summary(&self) -> Result<Option<String>> {
         Ok(self.digests()?.pop().map(|d| d.summary))
+    }
+
+    /// The latest full account (the whole talk so far, cleaned), when at least one digest ran.
+    pub fn latest_account(&self) -> Result<Option<String>> {
+        Ok(self.digests()?.pop().map(|d| d.account))
     }
 
     // ---- removing part of a transcript ------------------------------------------------
@@ -974,7 +1002,7 @@ impl Store {
     /// one transaction. `dry_run` rolls back and only reports the counts. Nothing happens
     /// when no segment is in the range.
     ///
-    /// The running summary is cumulative, so every digest that ended after `from` goes,
+    /// The account is cumulative, so every digest that ended after `from` goes,
     /// with the items from those digests on; their windows return to pending so the local
     /// model can rebuild them. The final report, the debrief and the conversation may
     /// quote the removed text, so they go whole. Stored Claude requests and responses are
@@ -1291,6 +1319,13 @@ fn migrate(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !cols.iter().any(|c| c == "duration_secs") {
         conn.execute_batch("ALTER TABLE cloud_call ADD COLUMN duration_secs REAL")?;
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(digest)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "account") {
+        conn.execute_batch("ALTER TABLE digest ADD COLUMN account TEXT NOT NULL DEFAULT ''")?;
     }
     Ok(())
 }

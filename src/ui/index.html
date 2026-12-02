@@ -295,7 +295,7 @@ ol.plain li { margin: 4px 0; }
       <span class="muted small" id="dCountdown"></span>
       <button class="btn" id="dDigestNow">Digest now</button>
     </div>
-    <p id="dSummaryText" class="small"></p>
+    <p id="dSummaryText" class="small" style="white-space:pre-wrap"></p>
   </div>
   <div class="toolbar">
     <input type="text" id="dNote" placeholder="Note for this moment (optional)">
@@ -812,13 +812,14 @@ function appendTurns(box, segs) {
     turn.querySelector("p").appendChild(span);
   }
 }
-/** The transcript with each local summary after the last segment it covers. */
+/** The transcript with the text each digest added to the account after the last segment
+ * it covers. (The abstract is the "Curated summary" panel on top.) */
 function appendWithSummaries(box, segs, digests) {
   const ds = [...(digests || [])].sort((a, b) => a.t_end - b.t_end);
   const add = (x) => {
     const p = document.createElement("div");
     p.className = "stretch-summary";
-    p.innerHTML = `<b>Summary at ${ts(x.t_end)}:</b> ${esc(x.summary)}`;
+    p.innerHTML = `<b>Added at ${ts(x.t_end)}:</b> ${esc(x.added || x.summary)}`;
     box.appendChild(p);
   };
   let i = 0;
@@ -1016,9 +1017,10 @@ function atLink(at, linked) {
   const t = parseTime(v);
   return linked && !Number.isNaN(t) ? `<a href="#" data-t="${t}">${esc(v)}</a>` : esc(v);
 }
-/** The report, questions first and the organized talk folded under them. `linked` only
- * for the selected session, whose transcript the links can jump to. Reports from before
- * 0.18 and local ones point at recorded items instead of carrying the text. */
+/** The report: the summary lead, the full organized talk (cloud passes), then questions
+ * and the moments folded under them. `linked` only for the selected session, whose
+ * transcript the links can jump to. Reports from before 0.18 and local ones point at
+ * recorded items instead of carrying the text. */
 function finalHtml(f, d, linked) {
   const byItem = new Map(d.items.map((i) => [i.id, i]));
   const old = (ids) => (ids || []).map((id) => byItem.get(id)).filter(Boolean);
@@ -1038,9 +1040,10 @@ function finalHtml(f, d, linked) {
     quotes.length ? `<h3>Quotes</h3>${quotes.map((q) => `<blockquote>${esc(q.text)}<footer>${q.who}${q.atHtml ? " · " + q.atHtml : ""}</footer></blockquote>`).join("")}` : "",
     f.follow_ups?.length ? `<h3>Follow-ups</h3><ul>${f.follow_ups.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "",
   ].join("");
-  return `<p>${esc(f.summary)}</p>
+  return `${f.summary ? `<p>${esc(f.summary)}</p>` : ""}
+    ${f.organized ? `<h3>The talk, organized</h3><div style="white-space:pre-wrap">${esc(f.organized)}</div>` : ""}
     ${qHtml ? `<h3>Questions</h3>${qHtml}` : f.questions ? `<p class="muted">No question from this talk met the bar.</p>` : ""}
-    ${organized ? `<details${qHtml ? "" : " open"}><summary>The talk, organized</summary>${organized}</details>` : ""}
+    ${organized ? `<details${qHtml ? "" : " open"}><summary>Key points, quotes and more</summary>${organized}</details>` : ""}
     <p class="muted small">Written by ${esc(f.written_by || "the local model")}</p>`;
 }
 document.addEventListener("click", (e) => {

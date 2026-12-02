@@ -9,8 +9,10 @@
 //!
 //! The local LLM runs only when Claude can't be used (see `cloud::route`). Its context is
 //! too small for the full transcript, so it first digests whatever is pending, then works
-//! from the summary and items alone and writes a condensed report. It writes no questions:
-//! judging what is worth the room's time is what it does badly.
+//! from the abstract and items alone. The final report's full text is the running account
+//! (assembled from the digests' appends) plus the appends the model returns at finalize —
+//! the local model never re-emits the account. It writes no questions: judging what is
+//! worth the room's time is what it does badly.
 //!
 //! Manual notes are written from memory during or after the talk; they may be incomplete
 //! or wrong. The model is told to treat them as hints and reconcile them against the
@@ -30,7 +32,7 @@ use crate::config::Config;
 use crate::course::Course;
 use crate::escalate::SpeakerNames;
 use crate::fmt_ts;
-use crate::llm::{JsonModel, LlamaClient};
+use crate::llm::{JsonModel, LlamaClient, digest};
 use crate::pipeline::{self, Analyzer};
 use crate::profile::Profile;
 use crate::report;
@@ -71,15 +73,18 @@ You close out the notes for a talk that has ended. You receive: the talk's title
 speakers, the full transcript (speaker-attributed and timestamped; it comes from speech \
 recognition, so expect misheard words), who the attendee is, the moments they marked, and \
 their manual notes. When the local model ran during the talk you also get its running \
-summary and the claims and quotes it recorded; these are often absent.
+account (the full cleaned text of the talk so far) and the claims and quotes it recorded; \
+these are often absent.
 
 Your main job: write the organized talk — the complete account of what was said, cleaned up \
 and structured. This is NOT a summary. Rules for `organized`:
-- Cover everything that was said: every fact, number, name, argument and point. Minimal \
-loss of information.
-- Remove filler words and false starts (eemh, uhm, repeated words, \"let me think\", \"so \
-basically\" when it adds nothing). Fix obvious transcription errors when the context makes \
-the intended word unambiguous.
+- Cover everything that was said: every fact, number, name, argument and point. Nothing is \
+omitted other than filler; retain 100% of the concepts in full. You have no length limit, \
+so completeness always beats brevity.
+- Remove only filler: false starts (eemh, uhm), repeated words, \"let me think\", \"so \
+basically\" when it adds nothing. If the exposition was verbose or meandering, compact it \
+for clarity — but never at the cost of a concept. Fix obvious transcription errors when \
+the context makes the intended word unambiguous.
 - Add structure: group related points into paragraphs, add short section headings (## …) \
 where the talk naturally changes topic. Keep the speaker attribution and timestamps ([mm:ss] \
 Name: …) so moments can still be cited.
@@ -129,19 +134,22 @@ in `explanations`.
 
 Return JSON only.";
 
-/// Local fallback prompt (no full transcript — the context is too small). Produces
-/// a summary-shaped report.
+/// Local fallback prompt (no full transcript — the context is too small). The report's
+/// account is the running account plus a delta; the model never re-emits the account.
 const LOCAL_SYSTEM: &str = "\
-You finalize the notes for a talk that has ended. You receive: the curated running \
-summary written while it happened, the notable quotes and claims that were recorded (each \
-with an id and timestamp), and the attendee's own manual notes.
+You finalize the notes for a talk that has ended. You receive: the curated abstract \
+written while it happened (a short introduction — the full account of the talk exists but \
+is too long for your context and is not included), the notable quotes and claims that \
+were recorded (each with an id and timestamp), and the attendee's own manual notes.
 
 Write the final, reconciled report. Rules:
-- summary: the definitive account of the talk (max 250 words, plain prose). Fold the \
-manual notes into it where they add anything, but reconcile: the transcript-derived \
-material is authoritative; the manual notes were written from memory and may be \
-inaccurate or garbled, so never let them override what was recorded. Do not weight the \
-manual notes more than the recorded material.
+- appends: return only additions, never a rewrite — the reader's full text is assembled \
+from what the digests appended plus your `appends`. `appends` carries, in full, whatever \
+the manual notes and the conversation below add that the abstract shows the talk lacks. \
+Reconcile the manual notes against the talk: the transcript-derived material is \
+authoritative; the notes were written from memory and may be inaccurate or garbled, so \
+never let them override what was recorded. Do not weight the manual notes more than the \
+recorded material.
 - key_points: 3–8 points worth remembering, each one sentence. `item_ids` links a point \
 to the recorded items it comes from (use their ids; [] when it comes from the notes \
 alone). `source` is \"transcript\" or \"notes\".
@@ -301,10 +309,11 @@ fn cloud_input(
         user.push_str(&p.render());
         user.push('\n');
     }
-    let summary = store.latest_summary()?.unwrap_or_default();
-    if !summary.trim().is_empty() {
-        user.push_str("\nRunning summary from the local model:\n");
-        user.push_str(summary.trim());
+    // Claude has no context limit, so it gets the full-length account, not just the abstract.
+    let account = store.latest_account()?.unwrap_or_default();
+    if !account.trim().is_empty() {
+        user.push_str("\nRunning account from the local model (the full cleaned text so far):\n");
+        user.push_str(account.trim());
         user.push('\n');
     }
     let (items, _) = recorded_items(store, &names)?;
@@ -330,21 +339,28 @@ fn local_pass(
     {
         tracing::warn!("digesting the rest of the talk failed: {e:#}");
     }
-    let summary = store.latest_summary()?.unwrap_or_default();
+    let prev_abstract = store.latest_summary()?.unwrap_or_default();
+    let account = store.latest_account()?.unwrap_or_default();
     let manual = store.manual_notes()?;
-    if summary.trim().is_empty() && manual.trim().is_empty() {
+    if account.trim().is_empty() && manual.trim().is_empty() {
         bail!(
-            "nothing to finalize locally: the local model wrote no summary (is llama-server \
+            "nothing to finalize locally: the local model wrote no account (is llama-server \
              up?) and there are no manual notes yet"
         );
     }
     let names = SpeakerNames::load(store)?;
     let (items, quote_ids) = recorded_items(store, &names)?;
-    let mut user = format!("Curated summary:\n{summary}\n\nRecorded items:\n{items}");
+    let mut user = format!("Curated abstract:\n{prev_abstract}\n\nRecorded items:\n{items}");
     user.push_str(&notes_block(&manual));
     user.push_str(&follow_up(qa, previous, LOCAL_CONVERSATION_CHARS));
     let llm = LlamaClient::connect(&cfg.llm)?;
     let mut out = llm.json("finalize", LOCAL_SYSTEM, &user, &local_schema(), LOCAL_MAX_TOKENS)?;
+    // The report's text is the running account with the model's appends applied; the local
+    // model only ever sees the abstract, so it cannot re-emit the account.
+    let delta: digest::Digest = serde_json::from_value(json!({
+        "appends": out["appends"].as_array().cloned().unwrap_or_else(|| json!([])),
+    }))?;
+    out["summary"] = json!(digest::apply(&prev_abstract, &account, &delta).account);
     out["keep_quotes"] = known_ids(&out["keep_quotes"], &quote_ids);
     let warning = why.map(|w| format!("{w}; the local model wrote this report"));
     if let Some(w) = &warning {
@@ -652,13 +668,14 @@ fn schema() -> Value {
     }))
 }
 
-/// Local fallback schema: the summary shape (no `organized`, no questions).
+/// Local fallback schema: appends onto the running account (no `organized`, no questions,
+/// no `summary` — the account itself is the report's text).
 fn local_schema() -> Value {
     let text = |max: usize| json!({"type": "string", "maxLength": max});
     json!({
         "type": "object",
         "properties": {
-            "summary": text(2200),
+            "appends": {"type": "array", "items": text(700), "maxItems": 8},
             "key_points": {"type": "array", "maxItems": 8, "items": {
                 "type": "object",
                 "properties": {
@@ -678,7 +695,7 @@ fn local_schema() -> Value {
             "keep_quotes": {"type": "array", "items": {"type": "integer"}, "maxItems": 6},
             "follow_ups": {"type": "array", "items": text(200), "maxItems": 8},
         },
-        "required": ["summary", "key_points", "explanations", "keep_quotes", "follow_ups"],
+        "required": ["appends", "key_points", "explanations", "keep_quotes", "follow_ups"],
         "additionalProperties": false,
     })
 }
@@ -708,16 +725,16 @@ mod tests {
     }
 
     #[test]
-    fn local_schema_has_summary_and_no_questions() {
+    fn local_schema_is_appends_only_and_has_no_questions() {
         let s = local_schema();
         assert!(
-            s["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("summary"))
+            s["required"].as_array().unwrap().contains(&json!("appends")),
         );
+        assert!(s["properties"].get("summary").is_none(), "no rewrite of the account");
+        assert!(s["properties"].get("edits").is_none(), "the model never sees the account");
         assert!(s["properties"].get("organized").is_none());
         assert!(s["properties"].get("keep_questions").is_none());
+        assert!(LOCAL_SYSTEM.contains("never a rewrite"));
         assert!(!LOCAL_SYSTEM.contains("questions still worth"));
     }
 

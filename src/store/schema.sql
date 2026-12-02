@@ -79,14 +79,17 @@ CREATE TABLE IF NOT EXISTS item (
 );
 CREATE INDEX IF NOT EXISTS item_window ON item (window_id);
 
--- Curated digests: every ~10 minutes the LLM folds the new transcript into the running
--- `summary`. Digest items live in `item`, anchored to the first window of the span.
+-- Curated digests: every ~10 minutes the LLM writes a new `summary` (the compact abstract
+-- shown on top and fed back to the model) and appends to the running `account` (the full
+-- text shown to the user, never fed back). Digest items live in `item`, anchored to the
+-- first window of the span.
 CREATE TABLE IF NOT EXISTS digest (
     id          INTEGER PRIMARY KEY,
     session_id  TEXT NOT NULL,
     t_start     REAL NOT NULL,
     t_end       REAL NOT NULL,
     summary     TEXT NOT NULL,
+    account     TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
 

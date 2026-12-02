@@ -110,15 +110,15 @@ fn intro_proposals(segments: &[SegmentRow], intros: &[SpeakerIntro]) -> Vec<Spea
 /// Build the items of one digest: at most two claims and quotes, validated against the
 /// digest range's real segments. `anchor` is the window row the items are
 /// stored under (the first window of the span); `segments` must cover the whole span.
-/// `summary` is the materialized summary after this digest's update was applied.
+/// `account` is the materialized account after this digest's appends were applied.
 pub fn build_digest(
     anchor: &WindowRow,
     segments: &[SegmentRow],
-    summary: &str,
+    account: &str,
     ex: &Digest,
 ) -> WindowItems {
     let mut out = WindowItems {
-        summary: summary.trim().to_string(),
+        summary: account.trim().to_string(),
         ..Default::default()
     };
     for st in &ex.claims {
@@ -325,14 +325,14 @@ mod tests {
     #[test]
     fn digest_items_are_validated_and_capped_kinds() {
         let d = crate::llm::digest::parse(
-            r#"{"summary":" Results and hiring.",
+            r#"{"appends":["Results and hiring."],
             "claims":[{"text":"Inference cost cut by 40%.","slot":1,"segs":[11,11],"importance":0.8}],
             "questions":[{"text":"Does it run on iGPUs?","slot":1,"segs":[12,12],"importance":0.9}],
             "quote_spans":[{"segs":[12,11],"why":"numbers"}],
             "speaker_intros":[]}"#,
         )
         .unwrap();
-        let w = build_digest(&window(), &segments(), &d.summary, &d);
+        let w = build_digest(&window(), &segments(), "Results and hiring.", &d);
         assert_eq!(w.summary, "Results and hiring.");
         let kinds: Vec<&str> = w.items.iter().map(|i| i.kind.as_str()).collect();
         assert_eq!(

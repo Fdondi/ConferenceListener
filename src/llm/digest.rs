@@ -1,15 +1,14 @@
 //! Curated digests, written by the local LLM when Claude can't be used: every ~10 minutes
-//! it reads the last summary and the new stretch of transcript, updates the summary and
-//! emits at most two notable quotes and claims. The update is usually incremental —
-//! sentences to append plus at most a few exact find→replace edits — so only the delta
-//! has to be generated; a full new summary is written at the start of a talk, when the
-//! summary outgrows its word cap, or when the model deems the new material reorganizing
-//! enough to deserve one.
+//! it reads the current abstract and the new stretch of transcript, and produces two things:
+//! `appends`, the stretch's content in full, which grow the running **account** — the full
+//! text of the talk shown to the user and never fed back to the model — and `summary`, a
+//! new compact **abstract** shown on top, which is the only thing of the earlier talk the
+//! model ever sees again. Keeping the abstract as the model's input is what keeps the
+//! prompt from growing; the account grows without bound and is never re-emitted by the
+//! model, only appended to. The digest also emits at most two notable quotes and claims.
 //!
-//! The summary is the model's only memory of the talk: earlier transcript isn't in the
-//! prompt, so a digest costs about the same at minute 100 as at minute 10. Questions worth
-//! asking are left to Claude (see `crate::finalize`): a stretch and a small model can't
-//! judge them.
+//! Questions worth asking are left to Claude (see `crate::finalize`): a stretch and a
+//! small model can't judge them.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -21,37 +20,32 @@ use crate::store::{SegmentRow, SpeakerRow};
 
 pub use super::extract::{QuoteSpan, SpeakerIntro, Statement};
 
-/// Word cap the summary must stay under (stated in the prompt).
-pub const SUMMARY_MAX_WORDS: usize = 180;
-/// A materialized summary past this many words forces a full rewrite on the next digest.
-pub const SUMMARY_REWRITE_WORDS: usize = 220;
-
 /// Static instructions; identical for every digest so llama-server can reuse its KV cache.
 pub const SYSTEM_PROMPT: &str = "\
 You are the curator of notes for a live talk, panel or round table. Roughly every ten \
-minutes you receive the current curated summary, which is all that remains of the talk \
-so far, and the new part of the transcript. Your job: keep the summary worth reading, \
-and surface only what is genuinely worth remembering.
+minutes you receive the current abstract — a short introduction to the talk so far, which \
+is ALL you will ever see of the earlier stretches — and the new part of the transcript.
 
 Each transcript line looks like `#<id> [mm:ss] S<n>: <text>`, where <id> is the segment id \
 and S<n> a diarized speaker slot. The transcript comes from speech recognition and may \
 contain errors.
 
-The request ends with an update-mode line:
-- append mode (the preferred path): `appends` carries one to four short, self-contained \
-English sentences covering only what this stretch adds. `edits` are exact find-to-replace \
-fixes to the current summary for what this stretch changed about earlier material (a \
-corrected name or number, a reopened thread); `find` must be an exact substring of the \
-current summary. Do not restate what the summary already says.
-- rewrite mode: `summary` carries the complete new summary (max 180 words, plain prose, \
-no bullet characters), folding in the new material, keeping what still matters and \
-dropping what is superseded. It replaces the previous summary entirely.
+The request ends with an update line. Return JSON with:
+- summary: the complete new abstract, replacing the old one (max 200 words, plain prose, \
+no bullet characters). It is shown at the top of the notes and is your only memory of the \
+talk so far, so it must orient you and the reader: the topic, the speakers, what has been \
+established, and where the talk currently is.
+- appends: the new stretch's content in full, as self-contained English prose — every \
+concept, fact, number, name and argument the stretch adds, edited for clarity. These \
+sentences are appended to the full account of the talk shown to the reader and are never \
+shown to you again, so make them self-contained; you cannot see the account itself, so \
+use the abstract to avoid duplicating what earlier stretches already added. Remove \
+filler (ums, false starts, repeated words, \"let me think\", \"so basically\" when it adds \
+nothing) and fix obvious recognition errors. If the speaker was verbose or meandering, \
+compact the exposition — but retain 100% of the concepts in full; never drop a point to \
+save space.
 
-On your own, switch to a full rewrite (`rewrite`: true) only when this stretch genuinely \
-changes how a significant part of what came before must be presented; otherwise stay in \
-append mode.
-
-Then, from this stretch only, return JSON with:
+Then, from this stretch only:
 - claims: at most 2 substantive statements from this stretch that a well-informed \
 attendee would regret missing (findings, numbers, decisions, strong opinions). \
 Rewrite each as one short, self-contained English sentence. Return [] when nothing \
@@ -71,22 +65,11 @@ item (0.5 useful, 0.8+ key insight).
 the new transcript.
 - slot: the speaker slot number (n from S<n>) who said it.
 
-Be selective. Silence (empty arrays) is better than noise.";
+Be selective about claims, quotes, intros and corrections — silence (empty arrays) is \
+better than noise. Never for `appends`: they carry the stretch's whole content.";
 
-const APPEND_LINE: &str = "Update mode: append. Update the current summary with `appends` \
-(and at most a few exact `edits`); a full rewrite only if this stretch genuinely \
-reorganizes it.";
-const REWRITE_LINE: &str = "Update mode: rewrite. Write the complete new summary \
-(max 180 words) in `summary`; leave `appends` and `edits` empty.";
-
-/// One exact find→replace fix to the current summary.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct Edit {
-    #[serde(default)]
-    pub find: String,
-    #[serde(default)]
-    pub replace: String,
-}
+const UPDATE_LINE: &str = "Write the new `summary` (the abstract replaces the old one) and \
+`appends` (the stretch's content in full, added to the account you never see again).";
 
 /// A word the speech recognition got wrong, with the spelling it should have been.
 /// Confident, grounded corrections are saved into the lesson's course preset, so
@@ -106,16 +89,12 @@ pub struct Correction {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct Digest {
-    /// True when the model wrote a complete new summary.
-    #[serde(default)]
-    pub rewrite: bool,
-    /// The full new summary; meaningful only when `rewrite` is true.
+    /// The complete new abstract; replaces the previous one (empty keeps it).
     #[serde(default)]
     pub summary: String,
+    /// The stretch's content in full, appended to the account (never fed back).
     #[serde(default)]
     pub appends: Vec<String>,
-    #[serde(default)]
-    pub edits: Vec<Edit>,
     #[serde(default)]
     pub claims: Vec<Statement>,
     #[serde(default)]
@@ -126,17 +105,16 @@ pub struct Digest {
     pub corrections: Vec<Correction>,
 }
 
-/// The result of applying a digest to the previous summary.
+/// The result of applying a digest: the new abstract and the grown account.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Applied {
     pub summary: String,
-    pub edits_applied: usize,
-    pub edits_skipped: usize,
+    pub account: String,
 }
 
-/// JSON schema enforced by llama-server's grammar sampler. `rewrite` first so the model
-/// commits to a mode before writing; every string length-capped so a degenerate
-/// generation cannot run on until `max_tokens`.
+/// JSON schema enforced by llama-server's grammar sampler. Every string length-capped so a
+/// degenerate generation cannot run on until `max_tokens`; `appends` gets the room, since
+/// it carries the stretch's whole content, and `summary` is small (the abstract is bounded).
 pub fn schema() -> Value {
     let text = |max: usize| json!({"type": "string", "maxLength": max});
     let segs = json!({"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2});
@@ -151,19 +129,11 @@ pub fn schema() -> Value {
         "required": ["text", "segs", "importance"],
         "additionalProperties": false,
     });
-    let edit = json!({
-        "type": "object",
-        "properties": {"find": text(160), "replace": text(280)},
-        "required": ["find", "replace"],
-        "additionalProperties": false,
-    });
     json!({
         "type": "object",
         "properties": {
-            "rewrite": {"type": "boolean"},
             "summary": text(1400),
-            "appends": {"type": "array", "items": text(300), "maxItems": 4},
-            "edits": {"type": "array", "items": edit, "maxItems": 3},
+            "appends": {"type": "array", "items": text(700), "maxItems": 12},
             "claims": {"type": "array", "items": statement, "maxItems": 2},
             "quote_spans": {"type": "array", "maxItems": 2, "items": {
                 "type": "object",
@@ -186,8 +156,7 @@ pub fn schema() -> Value {
             }},
         },
         "required": [
-            "rewrite", "summary", "appends", "edits",
-            "claims", "quote_spans", "speaker_intros", "corrections"
+            "summary", "appends", "claims", "quote_spans", "speaker_intros", "corrections"
         ],
         "additionalProperties": false,
     })
@@ -215,19 +184,19 @@ pub fn stretch_block(segments: &[SegmentRow]) -> String {
 /// How many course-vocabulary words the digest prompt lists (the preset is capped higher).
 const VOCAB_IN_PROMPT: usize = 120;
 
-/// Render the digest's user message: the current summary and the new transcript.
-/// `vocabulary` is the lesson's course preset: the correct spellings of the topic's words,
-/// so the model can spot (and report) mistranscriptions of them.
+/// Render the digest's user message: the current abstract (the only view of the earlier
+/// talk the model gets) and the new transcript. `vocabulary` is the lesson's course
+/// preset: the correct spellings of the topic's words, so the model can spot (and report)
+/// mistranscriptions of them.
 pub fn digest_prompt(
     prev_summary: &str,
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
     expected: &[String],
     vocabulary: &[String],
-    rewrite: bool,
 ) -> String {
     let mut out = String::new();
-    out.push_str(if rewrite { REWRITE_LINE } else { APPEND_LINE });
+    out.push_str(UPDATE_LINE);
     out.push_str("\n\n");
     let named: Vec<String> = speakers
         .iter()
@@ -258,7 +227,7 @@ pub fn digest_prompt(
     let first = segments.first();
     let last = segments.last();
     out.push_str(&format!(
-        "\nCurrent summary:\n{}\n",
+        "\nCurrent abstract (all you will see of the earlier talk):\n{}\n",
         if prev_summary.is_empty() {
             "(none yet; this is the start of the talk)"
         } else {
@@ -280,55 +249,42 @@ pub fn parse(content: &str) -> Result<Digest> {
     serde_json::from_str(&content[start..=end]).context("LLM output does not match the schema")
 }
 
-/// Apply a digest to the previous summary: a rewrite replaces it; otherwise the edits are
-/// applied (exact substring, first occurrence, in order) and the appends joined on.
-pub fn apply(prev: &str, d: &Digest) -> Applied {
-    if d.rewrite && !d.summary.trim().is_empty() {
-        return Applied {
-            summary: d.summary.trim().to_string(),
-            edits_applied: 0,
-            edits_skipped: 0,
-        };
-    }
-    let mut s = prev.trim().to_string();
-    let (mut applied, mut skipped) = (0, 0);
-    for e in &d.edits {
-        if e.find.is_empty() || e.find == e.replace || !s.contains(&e.find) {
-            skipped += 1;
-            continue;
-        }
-        s = s.replacen(&e.find, &e.replace, 1);
-        applied += 1;
-    }
+/// Apply a digest: `summary` replaces the previous abstract (an empty one keeps it); the
+/// appends are joined onto the account, which is never shown to the model again.
+pub fn apply(prev_summary: &str, prev_account: &str, d: &Digest) -> Applied {
+    let trimmed = d.summary.trim();
+    let summary = if trimmed.is_empty() {
+        prev_summary.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let mut account = prev_account.trim().to_string();
     for a in &d.appends {
         let a = a.trim();
         if a.is_empty() {
             continue;
         }
-        if !s.is_empty() {
-            s.push(' ');
+        if !account.is_empty() {
+            account.push(' ');
         }
-        s.push_str(a);
+        account.push_str(a);
     }
-    Applied {
-        summary: s,
-        edits_applied: applied,
-        edits_skipped: skipped,
-    }
+    Applied { summary, account }
 }
 
-/// Run one digest, retrying once on transport or parse errors.
+/// Run one digest, retrying once on transport or parse errors. `prev_summary` is the
+/// abstract the model sees; `prev_account` is the full account the appends land on.
 #[allow(clippy::too_many_arguments)]
 pub fn run_digest(
     client: &LlamaClient,
     prev_summary: &str,
+    prev_account: &str,
     segments: &[SegmentRow],
     speakers: &[SpeakerRow],
     expected: &[String],
     vocabulary: &[String],
-    rewrite: bool,
 ) -> Result<(Digest, Applied, Timings)> {
-    let user = digest_prompt(prev_summary, segments, speakers, expected, vocabulary, rewrite);
+    let user = digest_prompt(prev_summary, segments, speakers, expected, vocabulary);
     let schema = schema();
     let attempt = || -> Result<(Digest, Applied, Timings)> {
         let c = client.complete_json(SYSTEM_PROMPT, &user, &schema)?;
@@ -340,10 +296,7 @@ pub fn run_digest(
             );
         }
         let d = parse(&c.content)?;
-        if rewrite && !d.rewrite {
-            tracing::warn!("digest asked for a full rewrite, model appended instead");
-        }
-        Ok((d.clone(), apply(prev_summary, &d), c.timings))
+        Ok((d.clone(), apply(prev_summary, prev_account, &d), c.timings))
     };
     attempt().or_else(|e| {
         tracing::warn!("digest failed, retrying once: {e:#}");
@@ -356,72 +309,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_append_digest_and_applies_it() {
-        let raw = r#"{"rewrite":false,"summary":"",
+    fn parses_digest_and_applies_it_to_abstract_and_account() {
+        let raw = r#"{"summary":"Panel on inference costs; three vendors compared.",
             "appends":["The panel moved on to inference costs."],
-            "edits":[{"find":"three vendors","replace":"four vendors"}],
             "claims":[{"text":"Speculative decoding halves latency.","slot":1,"segs":[12,13],"importance":0.8}],
-            "quote_spans":[],"speaker_intros":[]}"#;
+            "quote_spans":[],"speaker_intros":[],"corrections":[]}"#;
         let d = parse(raw).unwrap();
-        assert!(!d.rewrite);
-        let a = apply("So far: three vendors compared their models.", &d);
+        let a = apply("Old abstract.", "So far: three vendors compared their models.", &d);
+        assert_eq!(a.summary, "Panel on inference costs; three vendors compared.");
         assert_eq!(
-            a.summary,
-            "So far: four vendors compared their models. The panel moved on to inference costs."
+            a.account,
+            "So far: three vendors compared their models. The panel moved on to inference costs."
         );
-        assert_eq!(a.edits_applied, 1);
-        assert_eq!(a.edits_skipped, 0);
     }
 
     #[test]
-    fn rewrite_replaces_the_summary() {
-        let raw = r#"{"rewrite":true,"summary":" Fresh account of the whole talk. ",
-            "appends":[],"edits":[],"claims":[],"quote_spans":[],"speaker_intros":[]}"#;
-        let d = parse(raw).unwrap();
-        assert!(d.rewrite);
-        let a = apply("Old summary.", &d);
-        assert_eq!(a.summary, "Fresh account of the whole talk.");
-    }
-
-    #[test]
-    fn missing_find_and_noop_edits_are_skipped() {
+    fn empty_summary_keeps_the_old_abstract_and_blank_appends_are_skipped() {
         let d = parse(
-            r#"{"rewrite":false,"summary":"","appends":["New point."],
-            "edits":[{"find":"absent","replace":"x"},{"find":"","replace":"y"},
-                     {"find":"same","replace":"same"}],
-            "claims":[],"quote_spans":[],"speaker_intros":[]}"#,
+            r#"{"summary":"  ","appends":["New point.","","   "],
+            "claims":[],"quote_spans":[],"speaker_intros":[],"corrections":[]}"#,
         )
         .unwrap();
-        let a = apply("Existing summary.", &d);
-        assert_eq!(a.summary, "Existing summary. New point.");
-        assert_eq!((a.edits_applied, a.edits_skipped), (0, 3));
+        let a = apply("Existing abstract.", "Existing account.", &d);
+        assert_eq!(a.summary, "Existing abstract.");
+        assert_eq!(a.account, "Existing account. New point.");
     }
 
     #[test]
     fn old_full_summary_output_still_parses() {
-        // Output shape written before the delta format, and before questions moved to
-        // Claude: keep it readable.
+        // Output shape from before the account/abstract split, and before questions moved
+        // to Claude: keep it readable.
         let raw = r#"{"summary":"Panel on local-first AI; costs discussed.",
             "claims":[{"text":"Speculative decoding halves latency.","slot":1,"segs":[12,13],"importance":0.8}],
             "questions":[{"text":"Does that hold on iGPUs?","segs":[14,14],"importance":0.6}],
             "quote_spans":[],"speaker_intros":[]}"#;
         let d = parse(raw).unwrap();
-        assert!(!d.rewrite);
-        assert!(d.summary.starts_with("Panel"));
+        assert_eq!(d.summary, "Panel on local-first AI; costs discussed.");
+        assert!(d.appends.is_empty());
         assert_eq!(d.claims.len(), 1);
         assert!(d.quote_spans.is_empty());
     }
 
     #[test]
-    fn schema_covers_delta_and_keeps_caps() {
+    fn schema_covers_abstract_and_appends_and_keeps_caps() {
         let s = schema();
         let keys: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys[0], "rewrite", "the model commits to a mode first");
-        assert_eq!(s["properties"]["appends"]["maxItems"], 4);
-        assert_eq!(s["properties"]["edits"]["maxItems"], 3);
+        assert_eq!(keys[0], "summary", "the abstract comes first");
+        assert_eq!(s["properties"]["appends"]["maxItems"], 12);
         assert_eq!(s["properties"]["claims"]["maxItems"], 2);
         assert_eq!(s["properties"]["quote_spans"]["maxItems"], 2);
-        assert!(s["required"].as_array().unwrap().contains(&json!("rewrite")));
+        assert!(s["properties"].get("edits").is_none(), "the account is never edited");
+        assert!(s["properties"].get("rewrite").is_none(), "no rewrite mode");
+        assert!(s["required"].as_array().unwrap().contains(&json!("summary")));
+        assert!(s["required"].as_array().unwrap().contains(&json!("appends")));
     }
 
     #[test]
@@ -448,10 +388,11 @@ mod tests {
             &[],
             &["Ada".into()],
             &["Kubernetes".into(), "WebGraph".into()],
-            false,
         );
-        let mode_at = p.find("Update mode: append").expect("mode line");
-        let summary_at = p.find("Current summary:\nFirst ten minutes: intro.").expect("summary");
+        let mode_at = p.find("Write the new `summary`").expect("update line");
+        let summary_at = p
+            .find("Current abstract (all you will see of the earlier talk):\nFirst ten minutes: intro.")
+            .expect("abstract");
         let new_at = p.find("#9 [01:00] S0: Hello again.").expect("new transcript");
         assert!(mode_at < summary_at && summary_at < new_at);
         assert!(!p.contains("Transcript stretches"), "no past transcript");
@@ -461,16 +402,18 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_prompt_asks_for_the_full_summary() {
-        let p = digest_prompt("", &[], &[], &[], &[], true);
-        assert!(p.contains("Update mode: rewrite"));
+    fn the_prompt_marks_the_abstract_as_the_only_view_of_the_past() {
+        let p = digest_prompt("", &[], &[], &[], &[]);
+        assert!(p.contains("added to the account you never see again"));
         assert!(p.contains("(none yet; this is the start of the talk)"));
+        assert!(SYSTEM_PROMPT.contains("ALL you will ever see of the earlier stretches"));
+        assert!(SYSTEM_PROMPT.contains("100% of the concepts"));
     }
 
     #[test]
     fn parses_corrections_and_defaults_them_away() {
         let d = parse(
-            r#"{"rewrite":false,"summary":"","appends":[],"edits":[],
+            r#"{"summary":"","appends":[],
             "claims":[],"quote_spans":[],"speaker_intros":[],
             "corrections":[{"heard":"kubernetis","intended":"Kubernetes","confidence":0.9}]}"#,
         )

@@ -174,9 +174,10 @@ fn context(store: &Store, names: &SpeakerNames) -> Result<String> {
             s.push_str(&report_text(&f));
         }
         None => {
-            if let Some(sum) = store.latest_summary()? {
-                s.push_str("\nCurated summary (the talk is not finalized yet):\n");
-                s.push_str(&sum);
+            // Claude has no context limit, so it gets the full-length account.
+            if let Some(acc) = store.latest_account()? {
+                s.push_str("\nCurated account (the talk is not finalized yet):\n");
+                s.push_str(&acc);
                 s.push('\n');
             }
         }

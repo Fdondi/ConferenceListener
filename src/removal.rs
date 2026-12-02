@@ -181,12 +181,12 @@ mod tests {
         let w1 = s.insert_window(0.0, 10.0, a, a).unwrap();
         let w2 = s.insert_window(10.0, 20.0, b, b).unwrap();
         let w3 = s.insert_window(20.0, 30.0, c, c).unwrap();
-        s.store_digest_result(0.0, 10.0, w1, &[w1], "An opening.", &[]).unwrap();
+        s.store_digest_result(0.0, 10.0, w1, &[w1], "An opening.", "An opening.", &[]).unwrap();
         let mut leak = item(w2, "claim", SECRET, vec![b], 0.9);
         leak.spans.t0 = 10.0;
         leak.spans.t1 = 20.0;
-        s.store_digest_result(10.0, 20.0, w2, &[w2], &format!("Then: {SECRET}"), &[leak]).unwrap();
-        s.store_digest_result(20.0, 30.0, w3, &[w3], &format!("Still: {SECRET}"), &[]).unwrap();
+        s.store_digest_result(10.0, 20.0, w2, &[w2], &format!("Then: {SECRET}"), "Account after two.", &[leak]).unwrap();
+        s.store_digest_result(20.0, 30.0, w3, &[w3], &format!("Still: {SECRET}"), "Account after two. Account after three.", &[]).unwrap();
         s.add_mark(15.0, "the merger").unwrap();
         s.propose_speaker(1, "The Banker", 0.6, "self-intro").unwrap();
         s.add_qa("When?", SECRET, "claude-opus-5-5").unwrap();
@@ -252,6 +252,7 @@ mod tests {
         let left: Vec<String> = store.segments().unwrap().into_iter().map(|s| s.text).collect();
         assert_eq!(left.len(), 2);
         assert_eq!(store.latest_summary().unwrap().as_deref(), Some("An opening."));
+        assert_eq!(store.latest_account().unwrap().as_deref(), Some("An opening."));
         assert!(store.search("merger", 10).unwrap().is_empty(), "search index");
         assert!(store.search("ninth", 10).unwrap().is_empty(), "search index");
         assert!(!store.search("opening", 10).unwrap().is_empty(), "the rest is still found");

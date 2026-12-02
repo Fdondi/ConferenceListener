@@ -140,9 +140,10 @@ impl Default for WindowConfig {
     }
 }
 
-/// Curated digests: every `secs` of audio the LLM updates the running summary — usually
-/// by appending a few sentences plus exact edits, a full rewrite only on compaction — and
-/// emits at most a couple of notable quotes, claims and questions.
+/// Curated digests: every `secs` of audio the LLM writes a new abstract (the compact
+/// summary shown on top and fed back to the model, keeping the prompt small) and appends
+/// the new stretch's content in full to the running account (the full text shown to the
+/// user, never fed back) — and emits at most a couple of notable quotes and claims.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DigestConfig {

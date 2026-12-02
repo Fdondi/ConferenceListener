@@ -30,6 +30,39 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.20.1] — 2026-11-25
+- Agent: mistral
+- Conversation/turn: 1/2
+- Changed: split the local digest into two texts so the model's input stops growing. Each
+  digest now stores an `account` (new column on `digest`, migrated in `store::migrate`) —
+  the cumulative full content of the talk, appended to by the model's `appends` and shown
+  to the user inline in the transcript ("Added at mm:ss" blocks) — and a `summary`, a
+  compact abstract shown on top in the UI and the *only* text of earlier stretches fed
+  back to the model (`src/llm/digest.rs`: prompt, schema, `apply`; `src/pipeline.rs`). The
+  account is never fed back nor re-emitted by the local model, so digest prompts stay
+  bounded no matter how long the lesson runs. Claude/Opus gets the full-length account
+  instead: `finalize::cloud_input` and `ask::context` now send `latest_account()`. The
+  local finalize pass sees only the abstract and returns just `appends`, which are applied
+  to the stored account to form the report's full text. Exact find→replace edits are gone
+  from the digest (the model never sees the account, so they had no target). Not compiled
+  or run here (live session owns the GPU); `rustfmt` parse-checks pass on all edited files.
+
+## [0.20.0] — 2026-11-25
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: summaries are now the full content of the lesson, not a gist. The local model's
+  running account (`src/llm/digest.rs`) has no word cap and is never rewritten: each digest
+  only appends the new stretch's content in full (filler removed, verbose or meandering
+  exposition compacted, 100% of the concepts retained) plus exact find→replace edits, since
+  the whole account may not fit in the model's output — the rewrite mode and the
+  180/220-word caps are gone (`src/pipeline.rs` no longer forces a rewrite). The local
+  finalize pass (`src/finalize.rs`) likewise returns `appends`/`edits` applied to the running
+  account instead of re-emitting a 250-word summary, so a local report carries the full
+  account too. Claude's `organized` prompt now states the same standard explicitly (nothing
+  omitted other than filler, no length limit) and the web UI shows the organized talk in the
+  final report (it previously only appeared in the Markdown). Not compiled or run here — the
+  live session owns the GPU; `rustfmt` parse-checks pass on all edited files.
+
 ## [0.19.0] — 2026-11-25
 - Agent: mistral
 - Conversation/turn: 1/1

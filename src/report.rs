@@ -129,9 +129,9 @@ pub fn render(store: &Store) -> Result<String> {
     // Final reconciled report (finalize pass), or the cloud debrief for older sessions.
     if let Some(f) = &final_report {
         writeln!(md, "## Final\n")?;
-        // Claude writes a short summary and the organized talk (its own section below);
-        // the local LLM a longer summary. Older reports hold ids of the local LLM's items
-        // instead of the `questions` and `quotes` Claude writes now.
+        // Both passes carry the talk's full account as `summary`; Claude additionally writes
+        // the organized talk (its own section below). Older reports hold ids of the local
+        // LLM's items instead of the `questions` and `quotes` Claude writes now.
         if let Some(s) = f["summary"].as_str().filter(|s| !s.is_empty()) {
             writeln!(md, "{s}\n")?;
         }
@@ -305,8 +305,8 @@ pub fn render(store: &Store) -> Result<String> {
         }
     }
 
-    // The curated summary while the session is not finalized yet; the final report
-    // replaces it once it exists.
+    // The curated abstract while the session is not finalized yet (the full account is
+    // inline in the transcript, as each digest's added text); the final report replaces it.
     if final_report.is_none()
         && let Some(d) = digests.last()
     {
@@ -569,13 +569,13 @@ pub fn render(store: &Store) -> Result<String> {
     Ok(md)
 }
 
-/// One digest's running summary, set off from the transcript around it.
+/// The text one digest added to the full account, set off from the transcript around it.
 fn write_digest(md: &mut String, d: &DigestRow) -> Result<()> {
     writeln!(
         md,
-        "> **Summary at {}:** {}\n",
+        "> **Added at {}:** {}\n",
         fmt_ts(d.t_end),
-        d.summary.replace('\n', " ")
+        d.added.replace('\n', " ")
     )?;
     Ok(())
 }
@@ -633,7 +633,7 @@ mod tests {
         q.slot = Some(1);
         let mut c = item(w, "claim", "Latency was halved.", vec![b], 0.9);
         c.slot = Some(1);
-        s.store_digest_result(0.0, 8.0, w, &[w], "Ada introduced her results.", &[c, q])
+        s.store_digest_result(0.0, 8.0, w, &[w], "Ada introduced her results.", "Ada introduced her results.", &[c, q])
             .unwrap();
         s.insert_window(8.0, 9.0, b + 2, b + 2).unwrap();
 
@@ -700,7 +700,7 @@ mod tests {
         let w = s.insert_window(0.0, 4.0, a, a).unwrap();
         let mut ask = item(w, "claim", "Needs Rust help", vec![a], 0.6);
         ask.slot = Some(1);
-        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", &[ask])
+        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", "Panel intro.", &[ask])
             .unwrap();
         let id = s.items().unwrap()[0].id;
         s.set_manual_notes("Ada wants Rust; email her?").unwrap();
@@ -732,7 +732,7 @@ mod tests {
         let w = s.insert_window(0.0, 4.0, a, a).unwrap();
         let mut ask = item(w, "claim", "Needs Rust help", vec![a], 0.6);
         ask.slot = Some(1);
-        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", &[ask])
+        s.store_digest_result(0.0, 4.0, w, &[w], "Panel intro.", "Panel intro.", &[ask])
             .unwrap();
         let id = s.items().unwrap()[0].id;
         s.set_final_report(&serde_json::json!({
@@ -795,14 +795,14 @@ mod tests {
         let d = s.insert_segment(&seg(0, 12.0, 16.0, "The tail.")).unwrap();
         let w1 = s.insert_window(0.0, 8.0, a, b).unwrap();
         let w2 = s.insert_window(8.0, 12.0, c, c).unwrap();
-        s.store_digest_result(0.0, 8.0, w1, &[w1], "Summary one.", &[]).unwrap();
-        s.store_digest_result(8.0, 12.0, w2, &[w2], "Summary two.", &[]).unwrap();
+        s.store_digest_result(0.0, 8.0, w1, &[w1], "Summary one.", "Summary one.", &[]).unwrap();
+        s.store_digest_result(8.0, 12.0, w2, &[w2], "Summary two.", "Summary one. Summary two.", &[]).unwrap();
         let _ = d;
         let md = render(&s).unwrap();
         let transcript = &md[md.find("## Transcript").unwrap()..];
         // The one speaker's paragraph is split where a summary goes.
         assert!(transcript.contains(
-            "**[00:00] S0:** First stretch. Still first.\n\n> **Summary at 00:08:** Summary one.\n\n**[00:08] S0:** Second stretch.\n\n> **Summary at 00:12:** Summary two.\n\n**[00:12] S0:** The tail."
+            "**[00:00] S0:** First stretch. Still first.\n\n> **Added at 00:08:** Summary one.\n\n**[00:08] S0:** Second stretch.\n\n> **Added at 00:12:** Summary two.\n\n**[00:12] S0:** The tail."
         ), "{transcript}");
     }
 
@@ -811,9 +811,9 @@ mod tests {
         let mut s = Store::create_in_memory(&meta()).unwrap();
         let a = s.insert_segment(&seg(0, 0.0, 4.0, "Only stretch.")).unwrap();
         let w = s.insert_window(0.0, 4.0, a, a).unwrap();
-        s.store_digest_result(0.0, 4.0, w, &[w], "All of it.", &[]).unwrap();
+        s.store_digest_result(0.0, 4.0, w, &[w], "All of it.", "All of it.", &[]).unwrap();
         let md = render(&s).unwrap();
-        assert!(md.ends_with("**[00:00] S0:** Only stretch.\n\n> **Summary at 00:04:** All of it.\n\n"), "{md}");
+        assert!(md.ends_with("**[00:00] S0:** Only stretch.\n\n> **Added at 00:04:** All of it.\n\n"), "{md}");
     }
 
     #[test]

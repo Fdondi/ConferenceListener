@@ -30,9 +30,11 @@ pause_secs = 1.5
 
 [digest]
 secs = 600.0         # only when Claude can't be used: every ~10 minutes the local LLM reads
-                     # the last summary plus the new transcript and updates the summary,
-                     # usually by appending a few sentences (plus exact edits), and may emit
-                     # up to 2 quotes and 2 claims (0 of each is fine and expected)
+                     # the current abstract plus the new transcript, writes a new abstract
+                     # (shown on top, fed back to the model so the prompt stays small) and
+                     # appends the stretch's content in full to the account (the full text of
+                     # the talk shown to you, never fed back) — and may emit up to 2 quotes
+                     # and 2 claims (0 of each is fine and expected)
 
 [llm]
 url = "http://127.0.0.1:8080"                 # llama-server; `tl` starts it when a command needs it
