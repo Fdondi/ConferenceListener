@@ -226,8 +226,9 @@ fn log_dir() -> PathBuf {
     }
 }
 
-/// The llama-server binary: `$TL_LLAMA_BIN`, next to the `tl` binary, `./tools/llama`
-/// (a repo checkout), or `llama-server` on PATH.
+/// The llama-server binary: `$TL_LLAMA_BIN`, next to the `tl` binary, in the global
+/// llama root (see [`crate::paths`]), in a repo checkout (under the `tl` binary or the
+/// working directory), or `llama-server` on `PATH`.
 fn llama_bin() -> PathBuf {
     if let Some(p) = std::env::var_os("TL_LLAMA_BIN").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
@@ -239,12 +240,29 @@ fn llama_bin() -> PathBuf {
         if next_to_tl.is_file() {
             return next_to_tl;
         }
+        // A repo checkout runs target/<profile>/tl; the tools sit at the repo root.
+        let repo_next_to_tl = dir.join("tools/llama/llama-server");
+        if repo_next_to_tl.is_file() {
+            return repo_next_to_tl;
+        }
+    }
+    let global = crate::paths::llama_root().join("llama-server");
+    if global.is_file() {
+        return global;
     }
     let in_repo = PathBuf::from("tools/llama/llama-server");
     if in_repo.is_file() {
         return in_repo;
     }
-    PathBuf::from("llama-server")
+    on_path().unwrap_or_else(|| PathBuf::from("llama-server"))
+}
+
+/// `llama-server` found on `PATH`, if anywhere.
+fn on_path() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|d| d.join("llama-server"))
+        .find(|p| p.is_file())
 }
 
 fn llm_args() -> Vec<String> {

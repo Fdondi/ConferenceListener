@@ -766,7 +766,7 @@ fn main() -> Result<()> {
             question,
             no_cloud,
         } => {
-            let a = talk_listener::ask::ask(&cfg, &db, &question.join(" "), None, !no_cloud)?;
+            let a = talk_listener::ask::ask(&cfg, &db, &question.join(" "), None, None, !no_cloud)?;
             if let Some(w) = a["warning"].as_str() {
                 println!("warning: {w}");
             }

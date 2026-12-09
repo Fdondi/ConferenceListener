@@ -358,7 +358,7 @@ fn local_pass(
     // The report's text is the running account with the model's appends applied; the local
     // model only ever sees the abstract, so it cannot re-emit the account.
     let delta: digest::Digest = serde_json::from_value(json!({
-        "appends": out["appends"].as_array().cloned().unwrap_or_else(|| json!([])),
+        "appends": out["appends"].as_array().cloned().unwrap_or_default(),
     }))?;
     out["summary"] = json!(digest::apply(&prev_abstract, &account, &delta).account);
     out["keep_quotes"] = known_ids(&out["keep_quotes"], &quote_ids);
@@ -779,6 +779,7 @@ mod tests {
             question: q.into(),
             answer: a.into(),
             model: String::new(),
+            reply_to: None,
         };
         let turns = vec![turn("first?", &"x".repeat(900)), turn("second?", "short")];
         let all = conversation(&turns, usize::MAX);
@@ -837,7 +838,7 @@ mod tests {
     #[test]
     fn claude_gets_everything_but_the_old_questions() {
         let store = session();
-        store.add_qa("What is paged?", "The blocks.", "claude-opus-5-5").unwrap();
+        store.add_qa("What is paged?", "The blocks.", "claude-opus-5-5", None).unwrap();
         let qa = store.qa().unwrap();
         let previous = json!({"organized": "Earlier account."});
         let input = cloud_input(&store, None, &qa, Some(&previous)).unwrap();

@@ -18,7 +18,8 @@ cd "$(dirname "$0")/.."
 DATA_DIR=${TL_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/talk-listener}
 MODELS_DIR=${TL_MODELS_DIR:-$DATA_DIR/models}
 LOGS=$DATA_DIR/logs
-LLAMA=${LLAMA:-tools/llama/llama-server}
+LLAMA=${LLAMA:-${TL_LLAMA_DIR:-$DATA_DIR/llama}/llama-server}
+[[ -x $LLAMA ]] || LLAMA=tools/llama/llama-server   # fall back to a repo checkout
 LLM_MODEL=${LLM_MODEL:-$MODELS_DIR/llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf}
 EMB_MODEL=${EMB_MODEL:-$MODELS_DIR/embed/Qwen3-Embedding-0.6B-Q8_0.gguf}
 LLM_CTX=${LLM_CTX:-16384}

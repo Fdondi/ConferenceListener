@@ -189,7 +189,7 @@ mod tests {
         s.store_digest_result(20.0, 30.0, w3, &[w3], &format!("Still: {SECRET}"), "Account after two. Account after three.", &[]).unwrap();
         s.add_mark(15.0, "the merger").unwrap();
         s.propose_speaker(1, "The Banker", 0.6, "self-intro").unwrap();
-        s.add_qa("When?", SECRET, "claude-opus-5-5").unwrap();
+        s.add_qa("When?", SECRET, "claude-opus-5-5", None).unwrap();
         s.set_final_report(&json!({"summary": SECRET})).unwrap();
         s.set_debrief(&json!({"summary": SECRET})).unwrap();
         let request = json!({

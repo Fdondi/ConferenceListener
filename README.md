@@ -47,7 +47,7 @@ Requirements: Rust ≥ 1.88 (edition 2024, let-chains), `ffmpeg`/`ffprobe`, a Vu
 
 ```sh
 scripts/fetch-models.sh      # ~5 GB into the global models dir: multitalker ASR, diarizer, Qwen3-4B, Qwen3-Embedding-0.6B, Nemotron 3.5 multilingual
-scripts/setup-llama.sh       # prebuilt llama.cpp (Vulkan) into tools/llama
+scripts/setup-llama.sh       # prebuilt llama.cpp (Vulkan) into the global llama root
 scripts/fetch-eval-data.sh   # optional: AMI ES2004a meeting + reference RTTM for benchmarks
 cargo build --release        # first build downloads ONNX Runtime
 scripts/start-servers.sh     # optional: LLM on :8080 (iGPU), embeddings on :8081 (CPU); `stop` / `status` too
@@ -74,7 +74,7 @@ The binary is self-contained (ONNX Runtime is linked in), and all state lives in
 | data: sessions, courses, profile, primes, logs, cloud log | `~/.local/share/talk-listener` (`$XDG_DATA_HOME/talk-listener`, or `$TL_DATA_DIR` to override) |
 | models | `~/.local/share/talk-listener/models` (`$TL_MODELS_DIR` to override; `scripts/fetch-models.sh` downloads there) |
 | config and `.env` | `./config.toml` / `./.env` when present, else `~/.config/talk-listener/config.toml` / `.env` |
-| llama-server binary | `$TL_LLAMA_BIN`, next to the `tl` binary, `./tools/llama`, or on `PATH` |
+| llama-server binary | `$TL_LLAMA_BIN`, next to the `tl` binary, `~/.local/share/talk-listener/llama` (`$TL_LLAMA_DIR`; where `scripts/setup-llama.sh` installs it), a repo checkout's `tools/llama`, or on `PATH` |
 
 The `data/` paths in this README mean the data dir above — e.g. `data/sessions/<id>.sqlite` is `~/.local/share/talk-listener/sessions/<id>.sqlite`. File arguments still resolve relative to your working directory, so give absolute paths for recordings (e.g. `tl process ~/Downloads/talk.mp4`).
 

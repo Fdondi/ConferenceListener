@@ -52,13 +52,16 @@ fn system() -> String {
 
 /// Ask about the session in `db`, with a `comment`, a highlighted `passage` (start and end
 /// in seconds) or both (on Claude, or the local LLM — see `cloud::with_fallback`); the turn
-/// is stored. Returns the answer, who wrote it, and a `warning` when the local LLM stood
-/// in for Claude. A lesson that may not go to Claude goes to the local LLM.
+/// is stored. `reply_to` is the id of a stored turn this one answers: the answer then sees
+/// that turn's thread (its root question and its replies) as the conversation, and the new
+/// turn is stored under it. Returns the answer, who wrote it, and a `warning` when the local
+/// LLM stood in for Claude. A lesson that may not go to Claude goes to the local LLM.
 pub fn ask(
     cfg: &Config,
     db: &Path,
     comment: &str,
     passage: Option<(f64, f64)>,
+    reply_to: Option<i64>,
     use_cloud: bool,
 ) -> Result<Value> {
     let comment = comment.trim();
@@ -73,7 +76,10 @@ pub fn ask(
     }
     let request = request_text(&store, &names, comment, passage)?;
     let question = request.as_str();
-    let history = store.qa()?;
+    let history = match reply_to {
+        Some(id) => thread(&store.qa()?, id)?,
+        None => store.qa()?,
+    };
     let context = context(&store, &names)?;
     let use_cloud = use_cloud && cloud::policy(cfg, &store)?.is_none();
     let ((answer, model), warning) = cloud::with_fallback(
@@ -102,8 +108,34 @@ pub fn ask(
             Ok((answer, local_name(&llm)))
         },
     )?;
-    let id = store.add_qa(question, &answer, &model)?;
-    Ok(json!({"id": id, "question": question, "answer": answer, "model": model, "warning": warning}))
+    let id = store.add_qa(question, &answer, &model, reply_to)?;
+    Ok(json!({"id": id, "question": question, "answer": answer, "model": model,
+               "reply_to": reply_to, "warning": warning}))
+}
+
+/// The thread a turn belongs to: its root question and every reply to it, in order.
+/// Bails when `id` is not a stored turn of this session.
+fn thread(history: &[QaRow], id: i64) -> Result<Vec<QaRow>> {
+    let by_id: std::collections::HashMap<i64, &QaRow> =
+        history.iter().map(|t| (t.id, t)).collect();
+    if !by_id.contains_key(&id) {
+        bail!("no stored question with id {id} to reply to");
+    }
+    let root_of = |mut cur: i64| {
+        while let Some(p) = by_id.get(&cur).and_then(|t| t.reply_to) {
+            if !by_id.contains_key(&p) {
+                break;
+            }
+            cur = p;
+        }
+        cur
+    };
+    let root = root_of(id);
+    Ok(history
+        .iter()
+        .filter(|t| root_of(t.id) == root)
+        .cloned()
+        .collect())
 }
 
 /// The request as stored and sent: the highlighted passage, as the attendee sees it in
@@ -314,7 +346,7 @@ mod tests {
         let (url, seen) = mock_api(vec![text_reply("Sixteen tokens [00:40].")]);
         let c = client_for(&url, dir.path());
         let store = session();
-        store.add_qa("What is paged?", "The KV blocks [00:00].", "claude-opus-5-5").unwrap();
+        store.add_qa("What is paged?", "The KV blocks [00:00].", "claude-opus-5-5", None).unwrap();
         let names = SpeakerNames::load(&store).unwrap();
         let lines = transcript_lines(&store, &names).unwrap();
         let history = store.qa().unwrap();
@@ -345,10 +377,35 @@ mod tests {
             std::path::Path::new("/nonexistent/session.sqlite"),
             "   ",
             None,
+            None,
             false,
         )
         .unwrap_err();
         assert!(e.to_string().contains("highlight a passage"), "{e:#}");
+    }
+
+    #[test]
+    fn a_reply_sees_only_its_own_thread() {
+        let turn = |id: i64, reply_to: Option<i64>| QaRow {
+            id,
+            at: String::new(),
+            question: format!("q{id}"),
+            answer: format!("a{id}"),
+            model: String::new(),
+            reply_to,
+        };
+        let history = vec![
+            turn(1, None),
+            turn(2, None),
+            turn(3, Some(1)),
+            turn(4, Some(3)),
+            turn(5, Some(2)),
+        ];
+        let ids = |v: Vec<QaRow>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(thread(&history, 3).unwrap()), [1, 3, 4]);
+        assert_eq!(ids(thread(&history, 4).unwrap()), [1, 3, 4]);
+        assert_eq!(ids(thread(&history, 5).unwrap()), [2, 5]);
+        assert!(thread(&history, 99).is_err());
     }
 
     #[test]

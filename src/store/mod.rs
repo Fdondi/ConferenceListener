@@ -129,7 +129,8 @@ pub struct MarkRow {
     pub created_at: String,
 }
 
-/// One follow-up question about the talk and its answer.
+/// One follow-up question about the talk and its answer. `reply_to` is the turn this
+/// one replies to (None for a new question), so conversations thread.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QaRow {
     pub id: i64,
@@ -137,6 +138,7 @@ pub struct QaRow {
     pub question: String,
     pub answer: String,
     pub model: String,
+    pub reply_to: Option<i64>,
 }
 
 /// One cloud request as logged (see `cloud_call` in the schema).
@@ -1203,17 +1205,17 @@ impl Store {
 
     // ---- follow-up questions ----------------------------------------------------------
 
-    pub fn add_qa(&self, question: &str, answer: &str, model: &str) -> Result<i64> {
+    pub fn add_qa(&self, question: &str, answer: &str, model: &str, reply_to: Option<i64>) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO qa (session_id, at, question, answer, model) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.session_id, now_rfc3339(), question, answer, model],
+            "INSERT INTO qa (session_id, at, question, answer, model, reply_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![self.session_id, now_rfc3339(), question, answer, model, reply_to],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn qa(&self) -> Result<Vec<QaRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, at, question, answer, model FROM qa WHERE session_id = ?1 ORDER BY id",
+            "SELECT id, at, question, answer, model, reply_to FROM qa WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([&self.session_id], |r| {
             Ok(QaRow {
@@ -1222,6 +1224,7 @@ impl Store {
                 question: r.get(2)?,
                 answer: r.get(3)?,
                 model: r.get(4)?,
+                reply_to: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1326,6 +1329,13 @@ fn migrate(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !cols.iter().any(|c| c == "account") {
         conn.execute_batch("ALTER TABLE digest ADD COLUMN account TEXT NOT NULL DEFAULT ''")?;
+    }
+    let mut stmt = conn.prepare("PRAGMA table_info(qa)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "reply_to") {
+        conn.execute_batch("ALTER TABLE qa ADD COLUMN reply_to INTEGER")?;
     }
     Ok(())
 }

@@ -108,14 +108,16 @@ CREATE TABLE IF NOT EXISTS final_report (
 );
 
 -- Follow-up questions about the talk, asked after finalizing, with the answers.
--- Finalizing again folds them into the final report.
+-- Finalizing again folds them into the final report. `reply_to` links a reply to the
+-- turn it answers, so a conversation threads under its first question.
 CREATE TABLE IF NOT EXISTS qa (
     id         INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL,
     at         TEXT NOT NULL,
     question   TEXT NOT NULL,
     answer     TEXT NOT NULL,
-    model      TEXT NOT NULL      -- who answered: a Claude model id, or the local LLM
+    model      TEXT NOT NULL,     -- who answered: a Claude model id, or the local LLM
+    reply_to   INTEGER            -- the qa row this turn replies to, NULL for a new question
 );
 
 -- Unused in session files: the profile corpus lives in <profile.dir>/corpus.sqlite.

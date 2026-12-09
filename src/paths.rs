@@ -38,6 +38,12 @@ pub fn models_root() -> PathBuf {
     env_path("TL_MODELS_DIR").unwrap_or_else(|| data_root().join("models"))
 }
 
+/// Where the llama.cpp tools live: `$TL_LLAMA_DIR`, else `<data_root>/llama`
+/// (where `scripts/setup-llama.sh` installs them).
+pub fn llama_root() -> PathBuf {
+    env_path("TL_LLAMA_DIR").unwrap_or_else(|| data_root().join("llama"))
+}
+
 /// Config root: `$XDG_CONFIG_HOME/talk-listener`, else `~/.config/talk-listener`.
 /// Holds `config.toml` and `.env` when the working directory has none.
 pub fn config_root() -> PathBuf {

@@ -323,12 +323,15 @@ fn route(
             crate::finalize::finalize(&app.cfg, &path, notes.as_deref(), true)
         }
         // A request about the talk, during it or after: a highlighted passage (`t0`, `t1`),
-        // a `comment`, or both. Finalizing folds the conversation into the report.
+        // a `comment`, or both, and optionally `reply_to` — the stored turn this one answers,
+        // so a conversation can continue under its answer. Finalizing folds the conversation
+        // into the report.
         (Method::Post, "/api/ask") => {
             let path = app.session_path(s(body, "id")?)?;
             let comment = body["comment"].as_str().unwrap_or("");
             let passage = body["t0"].as_f64().zip(body["t1"].as_f64());
-            crate::ask::ask(&app.cfg, &path, comment, passage, true)
+            let reply_to = body["reply_to"].as_i64();
+            crate::ask::ask(&app.cfg, &path, comment, passage, reply_to, true)
         }
         // This lesson's Claude setting: `allow` true (even if its course is offline), false
         // (offline), or null (follow the course).

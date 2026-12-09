@@ -177,6 +177,11 @@ ol.plain li { margin: 4px 0; }
 .qa { border-top: 1px solid var(--line); padding: 10px 0; }
 .qa .q { font-weight: 600; }
 .qa .a { white-space: pre-wrap; margin: 4px 0; }
+.qa .acts { display: flex; gap: 6px; margin-top: 4px; }
+.qa .acts button { border: 1px solid var(--line); background: none; border-radius: 5px; padding: 2px 8px; font-size: 13px; cursor: pointer; color: var(--muted); }
+.qa .replies { margin-left: 14px; padding-left: 12px; border-left: 2px solid var(--line); }
+.reply-form { margin-top: 6px; }
+.reply-form textarea { min-height: 48px; }
 
 /* Session pop-up: inspecting a session (e.g. from the Courses tab) without leaving the
    current view — while a session is live, the After tab keeps getting pulled back to
@@ -307,7 +312,7 @@ ol.plain li { margin: 4px 0; }
   <div class="cols wide-left">
     <div>
       <div class="panel" style="margin-bottom:20px">
-        <h2>Ask about this moment</h2>
+        <h2 id="dAskTitle">Ask about this moment</h2>
         <div class="row" style="margin-bottom:8px"><span class="muted small" id="dSel"></span><button class="btn" id="dSelClear" hidden>Clear highlight</button></div>
         <label class="field"><span>Your comment (optional with a highlight; Ctrl+Enter to send)</span>
           <textarea id="dComment" rows="2" placeholder="Is this worth asking? What do they mean by …?"></textarea></label>
@@ -869,6 +874,8 @@ const COMPOSERS = [
 function renderComposers() {
   const m = S.data && S.data.meta;
   const claude = m && m.route === "claude";
+  // With no highlight the request is about the talk as a whole, not a moment in it.
+  $("dAskTitle").textContent = S.sel ? "Ask about this moment" : "Ask about the talk";
   for (const c of COMPOSERS) {
     $(c.sel).textContent = S.sel ? `Highlighted ${ts(S.sel.t0)}–${ts(S.sel.t1)}.` : "Highlight a passage in the transcript and/or write a comment.";
     $(c.clear).hidden = !S.sel;
@@ -905,13 +912,71 @@ for (const c of COMPOSERS) {
   $(c.text).addEventListener("input", renderComposers);
   $(c.text).addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendRequest(c); });
 }
-/** One request and its answer. A long highlight stays folded under the comment. */
-function qaHtml(t) {
+/** Continue the conversation under a stored turn: the answer sees that thread, and the
+ * new turn is stored (and shown) as a reply to it. */
+async function sendReply(replyTo, form) {
+  const comment = form.querySelector("textarea").value.trim();
+  if (!S.id || S.asking || !comment) return;
+  const btn = form.querySelector("[data-reply-send]");
+  const err = form.querySelector(".rerr");
+  S.asking = true;
+  btn.disabled = true; btn.textContent = "Thinking…"; err.textContent = "";
+  renderComposers();
+  try {
+    const r = await api("/api/ask", { id: S.id, comment, reply_to: replyTo });
+    showWarning(r.warning);
+    await pollStatus(); await refresh(); renderAfter();
+  } catch (e) { err.textContent = e.message; }
+  S.asking = false;
+  renderComposers();
+}
+document.addEventListener("click", (e) => {
+  const rb = e.target.closest("[data-reply]");
+  if (rb) {
+    const form = rb.closest(".qa").querySelector(".reply-form");
+    form.hidden = !form.hidden;
+    if (!form.hidden) form.querySelector("textarea").focus();
+    return;
+  }
+  const sb = e.target.closest("[data-reply-send]");
+  if (sb) sendReply(+sb.closest(".qa").dataset.qaId, sb.closest(".reply-form"));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.matches(".reply-form textarea"))
+    sendReply(+e.target.closest(".qa").dataset.qaId, e.target.closest(".reply-form"));
+});
+/** One request and its answer, with a Reply control and an inline reply composer;
+ * this turn's replies render nested under it. A long highlight stays folded under
+ * the comment. */
+function qaHtml(t, children) {
   const m = /^Highlighted passage:\n([\s\S]*?)\n(?:\n([\s\S]*))?$/.exec(t.question);
   const q = m
     ? `<details class="small"><summary>Highlighted passage</summary><div style="white-space:pre-wrap">${esc(m[1])}</div></details>${m[2] ? `<div class="q">${esc(m[2])}</div>` : ""}`
     : `<div class="q">${esc(t.question)}</div>`;
-  return `<div class="qa">${q}<div class="a">${withTimes(t.answer)}</div><div class="muted small">${esc(t.model)}</div></div>`;
+  const replies = (children.get(t.id) || []).map((c) => qaHtml(c, children)).join("");
+  return `<div class="qa" data-qa-id="${t.id}">${q}<div class="a">${withTimes(t.answer)}</div>
+    <div class="muted small">${esc(t.model)}</div>
+    <div class="acts"><button type="button" data-reply>Reply</button></div>
+    <div class="reply-form" hidden>
+      <textarea rows="2" placeholder="Reply to this answer (Ctrl+Enter to send)"></textarea>
+      <div class="row" style="margin-top:6px"><button class="btn primary" type="button" data-reply-send>Reply</button><span class="error rerr"></span></div>
+    </div>
+    ${replies ? `<div class="replies">${replies}</div>` : ""}</div>`;
+}
+/** The stored turns as threads: top-level questions in order, each with its replies
+ * nested underneath. `newestFirst` for the During tab's live list. */
+function qaThreadsHtml(qa, newestFirst) {
+  const byId = new Map(qa.map((t) => [t.id, t]));
+  const children = new Map();
+  const roots = [];
+  for (const t of qa) {
+    if (t.reply_to && byId.has(t.reply_to)) {
+      if (!children.has(t.reply_to)) children.set(t.reply_to, []);
+      children.get(t.reply_to).push(t);
+    } else roots.push(t);
+  }
+  const list = newestFirst ? [...roots].reverse() : roots;
+  return list.map((t) => qaHtml(t, children)).join("");
 }
 /** Replies in the During tab, newest first; redrawn only when there is a new one. */
 function renderDrafts() {
@@ -919,7 +984,7 @@ function renderDrafts() {
   if (S.draftsShown === key) return;
   S.draftsShown = key;
   box.hidden = !qa.length;
-  box.innerHTML = qa.length ? `<h2>Your requests</h2>` + [...qa].reverse().map(qaHtml).join("") : "";
+  box.innerHTML = qa.length ? `<h2>Your requests</h2>` + qaThreadsHtml(qa, true) : "";
 }
 
 // ---- during actions ---------------------------------------------------------------
@@ -1162,7 +1227,7 @@ const withTimes = (s) => esc(s).replace(/\[((?:\d+:)?\d{1,2}:\d{2})\]/g, (m, t) 
 function renderQa() {
   const d = S.data, f = d.final;
   const qa = d.qa || [];
-  $("qaList").innerHTML = qa.map(qaHtml).join("");
+  $("qaList").innerHTML = qaThreadsHtml(qa, false);
   const b = $("qaFinalize");
   // Without a report, plain Finalize already folds the conversation in.
   b.hidden = !f || qa.length <= (f.qa_turns || 0);

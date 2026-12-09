@@ -30,6 +30,31 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.23.0] — 2026-12-09
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: llama-server lookup is location-independent — `llama_bin()` now also checks the
+  global llama root (`$TL_LLAMA_DIR`, else `<data root>/llama`) and a repo checkout under
+  the `tl` binary, and resolves `llama-server` on `PATH` for real; `scripts/setup-llama.sh`
+  installs into that global root, so a `cargo install`ed `tl` starts the servers (and
+  finalizes) from any working directory.
+
+## [0.22.0] — 2026-12-09
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: Q&A threads — a stored turn can now be answered with a reply (`reply_to` on the
+  `qa` table, `/api/ask`, and `ask::ask`): each request/answer in the During and After tabs
+  has a "Reply" composer underneath, and the model sees the thread being replied to. The
+  During tab's heading says "Ask about the talk" when nothing is highlighted, "Ask about
+  this moment" otherwise.
+
+## [0.21.0] — 2026-12-09
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: fixed a compile error in `src/finalize.rs` — `unwrap_or_else(|| json!([]))`
+  produced a `serde_json::Value` where a `Vec<Value>` was expected; replaced with
+  `unwrap_or_default()`.
+
 ## [0.20.1] — 2026-11-25
 - Agent: mistral
 - Conversation/turn: 1/2
