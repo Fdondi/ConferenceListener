@@ -30,6 +30,15 @@ Every version bump must be recorded below in the same change, one entry per vers
 
 Entries are kept newest-first. If a turn makes no changes, do not bump the version.
 
+## [0.24.0] — 2026-12-09
+- Agent: mistral
+- Conversation/turn: 1/1
+- Changed: During tab reordered — the curated summary (the cleaned-up talk, refreshed about
+  every ten minutes) is now pinned at the very top and always visible (no longer hidden on
+  the Claude route), with the exact live transcript directly under it; speakers, controls,
+  ask/feed panels moved below. Summary panel capped at 26vh and the live transcript at 62vh
+  so both stay on screen together.
+
 ## [0.23.0] — 2026-12-09
 - Agent: mistral
 - Conversation/turn: 1/1

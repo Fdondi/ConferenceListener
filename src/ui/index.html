@@ -147,7 +147,9 @@ textarea { min-height: 64px; resize: vertical; }
 
 /* Speech: the transcript reads as spoken words */
 .transcript { font-family: var(--speech); font-size: 16px; line-height: 1.55; }
-.transcript.live { max-height: 72vh; overflow-y: auto; padding-right: 6px; }
+.transcript.live { max-height: 62vh; overflow-y: auto; padding-right: 6px; }
+#dDigestPanel { margin-bottom: 20px; }
+#dDigestPanel #dSummaryText { max-height: 26vh; overflow-y: auto; margin: 0; }
 .turn { border-left: 3px solid var(--c, var(--line)); padding: 2px 0 2px 12px; margin: 0 0 12px; }
 .turn .who { font-family: var(--ui); font-size: 13px; color: var(--c); font-weight: 600; }
 .turn .who time { color: var(--muted); font-weight: 400; margin-left: 6px; }
@@ -293,7 +295,6 @@ ol.plain li { margin: 4px 0; }
 
 <section id="during" hidden>
   <p class="rules unclear" id="noProfile" hidden>No profile yet, so nothing is matched to your interests. <a href="#profile" data-tab-link="profile">Tell Talk Listener what matters to you</a>.</p>
-  <div class="speakers" id="dSpeakers"></div>
   <div class="panel" id="dDigestPanel">
     <div class="row" style="justify-content:space-between;align-items:center">
       <h2 style="margin:0">Curated summary</h2>
@@ -302,6 +303,9 @@ ol.plain li { margin: 4px 0; }
     </div>
     <p id="dSummaryText" class="small" style="white-space:pre-wrap"></p>
   </div>
+  <h2>Transcript</h2>
+  <div class="transcript live" id="liveTranscript"><p class="empty">Waiting for speech.</p></div>
+  <div class="speakers" id="dSpeakers"></div>
   <div class="toolbar">
     <input type="text" id="dNote" placeholder="Note for this moment (optional)">
     <button class="btn" id="dMark">Mark this moment</button>
@@ -309,27 +313,19 @@ ol.plain li { margin: 4px 0; }
     <button class="btn live" id="dStop">Stop recording</button>
     <span class="muted small" id="dInfo"></span>
   </div>
-  <div class="cols wide-left">
-    <div>
-      <div class="panel" style="margin-bottom:20px">
-        <h2 id="dAskTitle">Ask about this moment</h2>
-        <div class="row" style="margin-bottom:8px"><span class="muted small" id="dSel"></span><button class="btn" id="dSelClear" hidden>Clear highlight</button></div>
-        <label class="field"><span>Your comment (optional with a highlight; Ctrl+Enter to send)</span>
-          <textarea id="dComment" rows="2" placeholder="Is this worth asking? What do they mean by …?"></textarea></label>
-        <div class="row"><button class="btn primary" id="dAsk" disabled>Ask</button><span class="error" id="dAskErr"></span></div>
-      </div>
-      <div class="panel drafts" id="drafts" hidden style="margin-bottom:20px"></div>
-      <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
-      <div id="dFeedBox">
-        <h2>Feed</h2>
-        <div class="subnav" id="feedTabs" role="tablist"></div>
-        <div id="feed"><p class="empty">Notable quotes and claims appear here roughly every ten minutes, as the local model updates the summary.</p></div>
-      </div>
-    </div>
-    <div>
-      <h2>Transcript</h2>
-      <div class="transcript live" id="liveTranscript"><p class="empty">Waiting for speech.</p></div>
-    </div>
+  <div class="panel" style="margin-bottom:20px">
+    <h2 id="dAskTitle">Ask about this moment</h2>
+    <div class="row" style="margin-bottom:8px"><span class="muted small" id="dSel"></span><button class="btn" id="dSelClear" hidden>Clear highlight</button></div>
+    <label class="field"><span>Your comment (optional with a highlight; Ctrl+Enter to send)</span>
+      <textarea id="dComment" rows="2" placeholder="Is this worth asking? What do they mean by …?"></textarea></label>
+    <div class="row"><button class="btn primary" id="dAsk" disabled>Ask</button><span class="error" id="dAskErr"></span></div>
+  </div>
+  <div class="panel drafts" id="drafts" hidden style="margin-bottom:20px"></div>
+  <div id="pinnedBox" hidden><h2>Most relevant to you</h2><div class="pinned" id="pinned"></div></div>
+  <div id="dFeedBox">
+    <h2>Feed</h2>
+    <div class="subnav" id="feedTabs" role="tablist"></div>
+    <div id="feed"><p class="empty">Notable quotes and claims appear here roughly every ten minutes, as the local model updates the summary.</p></div>
   </div>
 </section>
 
@@ -996,17 +992,19 @@ $("dMark").onclick = async () => {
 };
 
 // ---- digest panel: current summary, countdown, manual trigger -----------------------
-// Only the local model digests: while Claude is in reach there is no running summary
-// (one written earlier in the lesson, when it wasn't, stays visible).
+// The cleaned-up summary sits at the top of the During tab at all times, with the exact
+// transcript directly under it. Only the local model digests: while Claude is in reach
+// there is no running summary (one written earlier in the lesson, when it wasn't, stays).
 function renderDigest() {
   const d = S.data; if (!d) return;
   const claude = d.meta && d.meta.route === "claude";
-  $("dDigestPanel").hidden = claude && !d.summary;
   $("dDigestNow").hidden = claude;
   $("dFeedBox").hidden = claude && !d.items.length;
   const interval = (d.meta && d.meta.digest_secs) || 600;
   $("dSummaryText").textContent = d.summary
-    || `(nothing yet — the first digest runs about ${Math.round(interval / 60)} minutes in; press “Digest now” to force it)`;
+    || (claude
+      ? "(no running summary while Claude is in reach for this talk)"
+      : `(nothing yet — the first digest runs about ${Math.round(interval / 60)} minutes in; press “Digest now” to force it)`);
   const cd = $("dCountdown");
   if (claude || !S.status || !S.status.live || !S.status.live.running) { cd.textContent = ""; return; }
   const pending = d.windows.filter((w) => w.status !== "done");
